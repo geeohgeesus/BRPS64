@@ -1,0 +1,11 @@
+--- a/nvn_exec.cpp
++++ b/nvn_exec.cpp
+@@ -179,7 +179,7 @@
+     for (int i = 0; i < 96; i++) g_op_ns[i] = 0, g_op_n[i] = 0;
+     HLOG("perf", "operations (ms/frame, count):%s", o.c_str());
+ }
+-void nvn_execute(const std::vector<Op>& ops) {
++void nvn_execute(const sar::CommandList<Op>& ops) {
+     auto t_exec = std::chrono::steady_clock::now();
+     struct Acc { std::chrono::steady_clock::time_point t; ~Acc() {
+         g_exec_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t).count(); } } acc{t_exec};

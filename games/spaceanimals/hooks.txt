@@ -1,0 +1,11 @@
+# Fiber and coroutine hooks for SpaceAnimalsRecomp update 2.0.0.
+# Source: SerenityG4K/SpaceAnimalsRecomp recomp/hooks.txt (GPL-3.0), commit c2b720d.
+# These are SDK symbol names plus one main-module address. They are not game assets.
+# The PS5 runtime registers these when the lifted modules are ready.
+
+sdk _ZN2nn2os15InitializeFiberEPNS0_9FiberTypeEPFS2_PvES3_S3_mi
+sdk _ZN2nn2os13FinalizeFiberEPNS0_9FiberTypeE
+sdk _ZN2nn2os13SwitchToFiberEPNS0_9FiberTypeE
+sdk _ZN2nn2os15GetCurrentFiberEv
+
+main 0xba33c30

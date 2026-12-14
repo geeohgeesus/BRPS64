@@ -1,0 +1,18 @@
+{
+  "title_id": "PPSA99255",
+  "concept_id": "99255",
+  "content_id": "UP9000-PPSA99255_00-PS5SARRECOMP0001",
+  "title_name": "BRPS64",
+  "data_dir_name": "sar-ps5",
+  "ini_name": "sar.ini",
+  "marker_name": "sar_data_root.txt",
+  "debug_port": 9074,
+  "game_title_id": "0400E88025B1A000",
+  "game_version": 131072,
+  "game_version_name": "2.0.0",
+  "upstream_repo": "https://github.com/SerenityG4K/SpaceAnimalsRecomp.git",
+  "upstream_commit": "c2b720d306d9d84173713f5d8e90ad5f6e8140f2",
+  "sdk_url": "https://github.com/Cloudiny/dkb-ps5-recomp/releases/download/ps5-kit-v1/ps5-kit-v1.tar.zst",
+  "sdk_sha256": "57f1c2a98b915eae28435387452bb91979a6b14847ffc9cc42a94903a4596081",
+  "flexible_memory_size": 754974720
+}

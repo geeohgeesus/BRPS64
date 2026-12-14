@@ -1,0 +1,85 @@
+--- a/a64/codegen.py
++++ b/a64/codegen.py
+@@ -10,8 +10,8 @@
+ import bisect
+ import os
+ import types
+-
+-import capstone
++from brps64_sink import Output
++
+ 
+ from . import jumptable
+ from .common import B, BCOND, BL, BLR, BR, RET, SEQ, TRAP, hx
+@@ -58,7 +58,10 @@
+         self.cache = {}
+         self.funcs = {}
+         self.stats = dict(unimpl={}, mid_entries=0, ext_targets=0, br_indirect=0, jumptables=0)
+-        self.md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
++        self.md = None
++        if comments:
++            import capstone
++            self.md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+         for s, e in module.functions:
+             self._add(self.base + s, self.base + e, "eh_frame")
+         self.fde_starts = sorted(self.funcs)
+@@ -224,9 +227,9 @@
+ 
+     def emit_function(self, f):
+         out = []
+-        src = bytes(self.m.img[f.start - self.base:f.end - self.base])
+         dis = {}
+         if self.comments:
++            src = bytes(self.m.img[f.start - self.base:f.end - self.base])
+             for a, s, mn, op in self.md.disasm_lite(src, f.start):
+                 dis[a] = f"{mn} {op}".strip()
+         out.append(f"// {f.origin} 0x{f.start:x}-0x{f.end:x}")
+@@ -235,10 +238,10 @@
+             pc = i.pc
+             if pc in f.labels:
+                 out.append(f"L_{pc:x}:")
+-            c = dis.get(pc, f".word 0x{i.word:08x}")
+             line = f"    TRACE({hx(pc)});" if self.trace else ""
+             body = self._emit_insn(f, i)
+             if self.comments:
++                c = dis.get(pc, f".word 0x{i.word:08x}")
+                 out.append(f"{line} /* {pc:x}: {c} */")
+             elif line:
+                 out.append(line)
+@@ -286,7 +289,6 @@
+ 
+     def write(self, outdir, funcs=None, per_file=1500, prefix=None, dispatch=True):
+         """Écrit les .cpp. `funcs` : adresses à émettre (défaut : toutes)."""
+-        os.makedirs(outdir, exist_ok=True)
+         prefix = prefix or self.m.name
+         addrs = sorted(self.funcs if funcs is None else funcs)
+         files = []
+@@ -302,7 +304,7 @@
+                 bodies.append(self.emit_function(f))
+                 ext |= {c for c in f.calls if c not in mine and c in self.funcs}
+             path = os.path.join(outdir, f"{prefix}_{n // per_file:04d}.cpp")
+-            with open(path, "w", newline="\n", encoding="utf-8") as fp:
++            with Output(path) as fp:
+                 fp.write(f"// Généré par recomp/recomp.py depuis le module {self.m.name} "
+                          f"(base 0x{self.base:x}). Dérivé du jeu : ne pas diffuser.\n")
+                 fp.write('#include "cpu.h"\n\n')
+@@ -343,9 +345,9 @@
+         files.append(self._write_dispatch(outdir, sorted(emitted), prefix))
+         return files
+ 
+-    def _write_dispatch(self, outdir, addrs, prefix):
++    def _write_dispatch(self, outdir, addrs, prefix, auto_register=True):
+         path = os.path.join(outdir, f"{prefix}_dispatch.cpp")
+-        with open(path, "w", newline="\n", encoding="utf-8") as fp:
++        with Output(path) as fp:
+             fp.write(f"// Table de dispatch du module {self.m.name}. Dérivé du jeu : ne pas diffuser.\n")
+             fp.write('#include "cpu.h"\n\n')
+             for a in addrs:
+@@ -359,5 +361,6 @@
+             fp.write("};\n\n")
+             fp.write(f"void recomp_register_{prefix}() {{\n"
+                      f"    rt_register_functions(k_addrs, k_fns, {len(addrs)});\n}}\n")
+-            fp.write(f"static int s_registered = (recomp_register_{prefix}(), 0);\n")
++            if auto_register:
++                fp.write(f"static int s_registered = (recomp_register_{prefix}(), 0);\n")
+         return path

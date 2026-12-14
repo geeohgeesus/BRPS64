@@ -1,0 +1,52 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: packages
+        run: sudo apt-get update && sudo apt-get install -y zstd clang make python3 ca-certificates curl libvulkan-dev libzstd-dev
+      - name: Fetch pinned runtime headers
+        run: python3 -c "from builder.upstream import ensure_upstream; ensure_upstream()"
+      - name: Install artwork tools
+        run: python3 -m pip install -r requirements-artwork.txt
+      - name: unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Cross-compile the base PS5 runtime
+        run: python3 -m builder build --shell --no-radv --out out/platform
+
+  player:
+    name: Full PS5 player with the console compiler
+    if: ${{ vars.BRPS64_SDK_RELEASE != '' }}
+    runs-on: ubuntu-24.04
+    needs: test
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: sudo apt-get update && sudo apt-get install -y zstd patch curl libvulkan-dev
+      - run: python -m pip install -r requirements-artwork.txt
+      - name: Retrieve the pinned developer SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SDK_RELEASE: ${{ vars.BRPS64_SDK_RELEASE }}
+        run: |
+          archive=$(jq -r .archive.name config/console-sdk.json)
+          digest=$(jq -r .archive.sha256 config/console-sdk.json)
+          gh release download "$SDK_RELEASE" --repo "$GITHUB_REPOSITORY" --pattern "$archive" --dir "$RUNNER_TEMP"
+          echo "$digest  $RUNNER_TEMP/$archive" | sha256sum --check -
+          mkdir -p .deps
+          tar --zstd -xf "$RUNNER_TEMP/$archive" -C .deps
+      - run: python -m builder build --shell --out out/player

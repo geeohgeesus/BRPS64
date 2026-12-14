@@ -1,0 +1,24 @@
+--- a/a64/module.py
++++ b/a64/module.py
+@@ -11,9 +11,9 @@
+ import struct
+ import sys
+ 
+-HERE = os.path.dirname(os.path.abspath(__file__))
+-PROJECT = os.path.abspath(os.path.join(HERE, "..", ".."))
+-sys.path.insert(0, os.path.join(PROJECT, "tools"))
++HERE = ""
++PROJECT = ""
++# These modules are frozen in the player and have no filesystem path.
+ 
+ # Bases d'adresse par défaut (espace 39 bits façon Horizon, libre dans un processus Windows).
+ DEFAULT_BASES = {
+@@ -65,7 +65,7 @@
+         self.name = name
+         # image projetée en lecture seule (from_work) : partagée entre les processus de fullbuild.py et hors de leur
+         # mémoire privée (252 Mo pour main) ; sinon copie modifiable, comme avant
+-        self.img = image if isinstance(image, mmap.mmap) else bytearray(image)
++        self.img = image if isinstance(image, (mmap.mmap, bytearray)) else bytearray(image)
+         self.base = DEFAULT_BASES.get(name, 0x0000007150000000) if base is None else base
+         self.size = len(self.img)
+         mod0 = struct.unpack_from("<I", self.img, 4)[0]

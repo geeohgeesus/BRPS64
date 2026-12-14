@@ -1,0 +1,72 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from builder.ftp_deploy import FtpForbidden, SafeFTP, deploy, iter_uploads
+from builder.title import console_data_root, console_title_root, load_title
+from tests.fake_ftp import FakeFtp
+
+
+class FtpTests(unittest.TestCase):
+    def test_kill_is_refused_before_any_socket(self) -> None:
+        ftp = SafeFTP()
+        with self.assertRaises(FtpForbidden):
+            ftp.putcmd("KILL")
+        with self.assertRaises(FtpForbidden):
+            ftp.putcmd("kill now")
+
+    def test_deploy_uses_cwd_mlsd_and_skips_saves(self) -> None:
+        title = load_title()
+        server = FakeFtp()
+        self.addCleanup(server.close)
+        server.files["/data/sar-ps5/saves/keep.dat"] = b"save-me"
+        server.dirs.update({"/", "/data", "/data/sar-ps5", "/data/sar-ps5/saves"})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            title_dir = root / title["title_id"]
+            data_dir = root / title["data_dir_name"]
+            (title_dir / "sce_module").mkdir(parents=True)
+            (title_dir / "sce_sys").mkdir(parents=True)
+            (title_dir / "eboot.bin").write_bytes(b"EBOOT")
+            (title_dir / "sce_module" / "libc.prx").write_bytes(b"LIBC")
+            (title_dir / "sce_sys" / "param.json").write_text('{"titleId":"PPSA99255"}')
+            (title_dir / "sce_sys" / "icon0.png").write_bytes(b"PNG")
+            (title_dir / title["marker_name"]).write_text("/data/sar-ps5\n")
+            (data_dir / "saves").mkdir(parents=True)
+            (data_dir / "saves" / "local.dat").write_bytes(b"do-not-upload")
+            (data_dir / "game" / "exefs").mkdir(parents=True)
+            (data_dir / "game" / "exefs" / "main").write_bytes(b"NSO")
+            (data_dir / title["ini_name"]).write_text("debug=1\n")
+            big = data_dir / "game" / "romfs"
+            big.mkdir(parents=True)
+            (big / "blob.bin").write_bytes(b"12345")
+            plan = iter_uploads(
+                title_dir,
+                data_dir,
+                console_title_root(title),
+                console_data_root(title),
+            )
+            self.assertTrue(plan[-1][0].name == "param.json")
+            self.assertFalse(any("saves" in remote for _local, remote in plan))
+            done = deploy(
+                "127.0.0.1",
+                server.port,
+                title_dir,
+                data_dir,
+                console_title_root(title),
+                console_data_root(title),
+                stage_at=4,
+            )
+        self.assertIn("CWD", server.verbs)
+        self.assertIn("MLSD", server.verbs)
+        self.assertNotIn("KILL", server.verbs)
+        self.assertEqual(server.files["/data/homebrew/PPSA99255/eboot.bin"], b"EBOOT")
+        self.assertEqual(server.files["/data/homebrew/PPSA99255/sce_sys/param.json"], b'{"titleId":"PPSA99255"}')
+        self.assertEqual(server.files["/data/sar-ps5/game/exefs/main"], b"NSO")
+        self.assertEqual(server.files["/data/sar-ps5/saves/keep.dat"], b"save-me")
+        self.assertNotIn("/data/sar-ps5/saves/local.dat", server.files)
+        stor_targets = [remote for how, remote in done if how == "stor"]
+        self.assertTrue(stor_targets[-1].endswith("param.json"))
+        self.assertTrue(any(remote.endswith("blob.bin") for remote in stor_targets))

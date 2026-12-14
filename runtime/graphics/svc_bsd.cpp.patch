@@ -1,0 +1,74 @@
+--- a/svc_bsd.cpp
++++ b/svc_bsd.cpp
+@@ -3,7 +3,7 @@
+ // eventfd sont réels (compteur), et poll() bloque jusqu'à l'expiration du délai ou l'écriture
+ // d'un eventfd surveillé : c'est ce dont a besoin une boucle d'événements de type libuv.
+ // errno de style FreeBSD (le module système bsd en dérive).
+-#include "svc_util.h"
++#include "sar_local_request.h"
+ 
+ #include <chrono>
+ #include <condition_variable>
+@@ -40,7 +40,7 @@
+     int16_t events, revents;
+ };
+ 
+-void ret(Request& r, int32_t v, int32_t err) {
++void ret(SarLocalRequest& r, int32_t v, int32_t err) {
+     r.push<int32_t>(v);
+     r.push<int32_t>(err);
+ }
+@@ -65,7 +65,7 @@
+     return re;
+ }
+ 
+-void handle(Request& r) {
++void handle(SarLocalRequest& r) {
+     static std::set<uint32_t> seen;
+     {
+         std::lock_guard<std::mutex> lk(g_lk);
+@@ -98,7 +98,12 @@
+         int32_t nfds = a0, timeout = a1;
+         auto in = r.in_buf();
+         auto out = r.out_buf();
+-        std::vector<PollFd> p(nfds > 0 ? nfds : 0);
++        if (nfds < 0 || uint64_t(nfds) > in.size / sizeof(PollFd) ||
++            uint64_t(nfds) > out.size / sizeof(PollFd)) {
++            ret(r, -1, 22);
++            return;
++        }
++        std::vector<PollFd> p(static_cast<size_t>(nfds));
+         if (nfds > 0 && in.addr) memcpy(p.data(), (void*)in.addr, std::min<uint64_t>(in.size, p.size() * 8));
+         std::unique_lock<std::mutex> lk(g_lk);
+         auto count = [&] {
+@@ -169,7 +174,7 @@
+             if (pit == g_fds.end()) { ret(r, -1, 32 /*EPIPE*/); return; }
+             auto b = r.in_buf();
+             const uint8_t* d = (const uint8_t*)b.addr;
+-            pit->second.rx.insert(pit->second.rx.end(), d, d + b.size);
++            if (b.size) pit->second.rx.insert(pit->second.rx.end(), d, d + b.size);
+             g_cv.notify_all();
+             ret(r, (int32_t)b.size, 0);
+             return;
+@@ -305,12 +310,12 @@
+     ret(r, -1, E_NOTSUP);
+ }
+ 
+-struct Registrar {
+-    Registrar() {
+-        for (const char* n : {"bsd:u", "bsd:s", "bsd:a"})
+-            register_service(n, [n] { return svc(n, [](Request& r) { handle(r); return true; }); });
+-    }
+-} g_reg;
+-
+-}  // namespace
+-}  // namespace hos
++} // namespace
++
++extern "C" void sar_local_bsd(IpcCall* call) {
++    SarLocalRequest request(*call);
++    handle(request);
++    call->ok = 1;
++}
++
++} // namespace hos

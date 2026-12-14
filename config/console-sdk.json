@@ -1,0 +1,16 @@
+{
+  "cpython": "2dc476bcb9142cd25d7e1d52392b73a3dcdf1756",
+  "glslang": "e1b562a8bed273a02f30b59b66a5d499793cede5",
+  "llvm": "llvmorg-21.1.8",
+  "pit_stop": "e8981af888beb625ccd93f9aa3b579444aff2521",
+  "archive": {
+    "name": "brps64-console-sdk-v1.tar.zst",
+    "sha256": "c0db426abfcba7fcb73b5055e6a9850c60825ae9cfd0fd2aa737dc0dc199aedd"
+  },
+  "libraries": {
+    "native-compile-link.o": "d3d4eafa5bc1f3ffb9259018224c23fad428580b88045d9ee8a65e8d4f6097fe",
+    "libpython3.12.a": "a15c1bad00091b14ccd78ef0e2218b6f3bd30b605297e74b7359d764f1ddaf0e",
+    "libglslang.a": "bafb05f91b763f10989727835b55c03d2dd32ace39fa7988f5bc1b9a3a56a90a",
+    "libglslang-default-resource-limits.a": "58be405909d1f25201119956c3230c842e3fdcf7425f33101d4cebd728facfd1"
+  }
+}

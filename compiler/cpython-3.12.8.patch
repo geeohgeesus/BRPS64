@@ -1,0 +1,66 @@
+diff --git a/Objects/floatobject.c b/Objects/floatobject.c
+index 92d40e8..e1e33c2 100644
+--- a/Objects/floatobject.c
++++ b/Objects/floatobject.c
+@@ -4,6 +4,16 @@
+    for any kind of float exception without losing portability. */
+ 
+ #include "Python.h"
++#include <fenv.h>
++static int barrel_float_rounds(void) {
++    switch (fegetround()) {
++        case FE_TONEAREST: return 1;
++        case FE_TOWARDZERO: return 0;
++        case FE_UPWARD: return 2;
++        case FE_DOWNWARD: return 3;
++        default: return -1;
++    }
++}
+ #include "pycore_dtoa.h"          // _Py_dg_dtoa()
+ #include "pycore_floatobject.h"   // _PyFloat_FormatAdvancedWriter()
+ #include "pycore_initconfig.h"    // _PyStatus_OK()
+@@ -124,7 +134,7 @@ PyFloat_GetInfo(void)
+     SetIntFlag(DBL_MANT_DIG);
+     SetDblFlag(DBL_EPSILON);
+     SetIntFlag(FLT_RADIX);
+-    SetIntFlag(FLT_ROUNDS);
++    SetIntFlag(barrel_float_rounds());
+ #undef SetIntFlag
+ #undef SetDblFlag
+ #undef SetFlag
+diff --git a/Python/fileutils.c b/Python/fileutils.c
+index c752175..b62fca8 100644
+--- a/Python/fileutils.c
++++ b/Python/fileutils.c
+@@ -2916,6 +2916,7 @@ _Py_closerange(int first, int last)
+     }
+     else
+ #endif /* HAVE_CLOSE_RANGE */
++#undef USE_CLOSEFROM /* console libc uses the ordinary close loop */
+ #ifdef USE_CLOSEFROM
+     if (last >= sysconf(_SC_OPEN_MAX)) {
+         /* Any errors encountered while closing file descriptors are ignored */
+diff --git a/configure b/configure
+index 241cf8f..4387bce 100755
+--- a/configure
++++ b/configure
+@@ -4276,6 +4276,10 @@ then
+ 	*-*-emscripten)
+ 	    ac_sys_system=Emscripten
+ 	    ;;
++        *-*-freebsd*)
++            ac_sys_system=FreeBSD
++            ;;
++
+ 	*-*-wasi)
+ 	    ac_sys_system=WASI
+ 	    ;;
+@@ -4338,7 +4342,7 @@ if test "$cross_compiling" = yes; then
+ 	*-*-vxworks*)
+ 		_host_cpu=$host_cpu
+ 		;;
+-	wasm32-*-* | wasm64-*-*)
++	*-*-freebsd* | wasm32-*-* | wasm64-*-*)
+ 		_host_cpu=$host_cpu
+ 		;;
+ 	*)

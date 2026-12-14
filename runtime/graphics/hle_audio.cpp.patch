@@ -1,0 +1,160 @@
+--- a/hle_audio.cpp
++++ b/hle_audio.cpp
+@@ -3,7 +3,13 @@
+ // rythme de la carte son (audio_out.cpp, WASAPI) ; sans périphérique, une horloge virtuelle le vide à
+ // 48 kHz (comportement d'avant, muet). L'événement de notification d'un flux est créé par le SDK
+ // lui-même (nn::os::CreateSystemEvent appelé depuis le natif) puis signalé quand il y a de la place.
+-#include "svc_util.h"
++#include "hos.h"
++#include <memory>
++
++extern "C" uint64_t sar_guest_export(const char *);
++extern "C" void **sar_capture_created_event(void **);
++extern "C" void sar_event_signal(void *);
++extern "C" void sar_event_release(void *);
+ #include "audio_out.h"
+ 
+ #include <algorithm>
+@@ -29,7 +35,7 @@
+     double vdrain = 0;               // horloge virtuelle : trames dues (fraction comprise)
+     float gain = 1.0f;               // SetOutputStreamGain
+     std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+-    std::shared_ptr<KObject> event;  // notification (peut être nul)
++    std::shared_ptr<void> event;  // notification (peut être nul)
+     uint64_t written = 0, played = 0, underruns = 0;
+ };
+ std::mutex g_lk;
+@@ -62,7 +68,7 @@
+ // Mixeur appelé par le fil de rendu audio (audio_out.cpp), au rythme de la carte son.
+ void mix(float* out, uint32_t n) {
+     memset(out, 0, (size_t)n * 8);
+-    std::vector<std::shared_ptr<KObject>> sig;
++    std::vector<std::shared_ptr<void>> sig;
+     {
+         std::lock_guard<std::mutex> lk(g_lk);
+         for (auto& [k, s] : g_streams) {
+@@ -92,14 +98,16 @@
+         uint32_t cur = g_peak_bits.load();
+         while (pb > cur && !g_peak_bits.compare_exchange_weak(cur, pb)) {}   // flottants positifs : ordre des bits
+     }
+-    for (auto& e : sig) kernel_signal(e.get(), true);   // place libre : le jeu écrit la suite
+-}
++    for (auto& e : sig) sar_event_signal(e.get());   // place libre : le jeu écrit la suite
++}
++
++std::atomic<bool> clock_running{true};
+ 
+ void clock_thread() {
+     auto next_log = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+-    for (;;) {
++    while (clock_running.load(std::memory_order_acquire)) {
+         std::this_thread::sleep_for(std::chrono::milliseconds(5));
+-        std::vector<std::shared_ptr<KObject>> sig;
++        std::vector<std::shared_ptr<void>> sig;
+         {
+             std::lock_guard<std::mutex> lk(g_lk);
+             for (auto& [k, s] : g_streams) {
+@@ -118,11 +126,11 @@
+                          audio_out::active() ? "audio device" : "virtual clock");
+             }
+         }
+-        for (auto& e : sig) kernel_signal(e.get(), true);
+-    }
+-}
+-
+-std::shared_ptr<KObject> make_guest_event(CPUState* ctx, uint64_t system_event) {
++        for (auto& e : sig) sar_event_signal(e.get());
++    }
++}
++
++std::shared_ptr<void> make_guest_event(CPUState* ctx, uint64_t system_event) {
+     if (!system_event || !g_sym_create_event) return nullptr;
+     // nn::os::CreateSystemEvent(SystemEventType*, EventClearMode_AutoClear, interProcess) : le
+     // SDK crée un vrai événement noyau, dont on récupère l'objet pour le signaler nous-mêmes
+@@ -130,12 +138,18 @@
+     ctx->x[0] = system_event;
+     ctx->x[1] = 1;
+     ctx->x[2] = 1;
++    void* event = nullptr;
++    void** previous = sar_capture_created_event(&event);
+     call_guest(ctx, g_sym_create_event);
++    sar_capture_created_event(previous);
+     uint32_t r = (uint32_t)ctx->x[0];
+-    std::shared_ptr<KObject> e = kernel_last_created_event();
+     *ctx = saved;
+-    if (r) HLOG("audio", "CreateSystemEvent failed (0x%x)", r);
+-    return e;
++    if (r || !event) {
++        sar_event_release(event);
++        HLOG("audio", "CreateSystemEvent returned 0x%x, event %s", r, event ? "created" : "missing");
++        return {};
++    }
++    return std::shared_ptr<void>(event, sar_event_release);
+ }
+ 
+ void open_stream(CPUState* ctx, uint64_t s, uint64_t ev, uint64_t fmt) {
+@@ -300,7 +314,7 @@
+     int32_t rate = 48000, channels = 2;
+     int pending = 0, completed = 0;
+ };
+-struct OpusMgr { std::shared_ptr<KObject> event; };
++struct OpusMgr { std::shared_ptr<void> event; };
+ std::map<uint64_t, OpusDec> g_dec;
+ std::map<uint64_t, OpusMgr> g_mgr;
+ 
+@@ -356,7 +370,7 @@
+     ctx->x[0] = 0;
+ }
+ void o_execute(CPUState* ctx) {   // (mgr*) : tout ce qui attend est « décodé »
+-    std::shared_ptr<KObject> e;
++    std::shared_ptr<void> e;
+     {
+         std::lock_guard<std::mutex> lk(g_lk);
+         for (auto& [k, d] : g_dec)
+@@ -366,7 +380,7 @@
+             }
+         e = g_mgr[ctx->x[0]].event;
+     }
+-    if (e) kernel_signal(e.get(), true);
++    if (e) sar_event_signal(e.get());
+     ctx->x[0] = 0;
+ }
+ void o_free_io(CPUState* ctx) { ctx->x[0] = 8; }
+@@ -394,13 +408,13 @@
+ 
+ }  // namespace
+ 
+-// Pour les autres HLE : crée un événement système invité (nn::os::SystemEventType) via le SDK.
+-std::shared_ptr<KObject> hle_make_system_event(CPUState* ctx, uint64_t system_event) {
+-    return make_guest_event(ctx, system_event);
++void sar_make_idle_event(CPUState *ctx, uint64_t address) {
++    /* The SDK retains the waitable handle. No input device will signal it. */
++    make_guest_event(ctx, address);
+ }
+ 
+ void hle_audio_init() {
+-    g_sym_create_event = find_export("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
++    g_sym_create_event = sar_guest_export("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
+     struct O { const char* sym; RecompFn fn; };
+     const O ov[] = {
+         {"_ZN2nn5audio16OpenOutputStreamEPNS0_16OutputStreamTypeEPNS_2os11SystemEventEPvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEiiNS_4util10BitFlagSetILi32ENS0_16OutputStreamFlagEEE", a_open_ev},
+@@ -446,9 +460,17 @@
+     };
+     int n = 0;
+     for (auto& o : ov) n += override_export(o.sym, o.fn);
+-    std::thread(clock_thread).detach();
++    struct AudioClock {
++        std::thread worker{clock_thread};
++        ~AudioClock() {
++            audio_out::start(nullptr);
++            clock_running.store(false, std::memory_order_release);
++            if (worker.joinable()) worker.join();
++        }
++    };
++    static AudioClock clock;
+     audio_out::start(mix);
+-    HLOG("hle", "audio: %d nn::audio / nn::codec functions replaced (Windows output, Opus → silence)", n);
++    HLOG("hle", "audio: %d nn::audio / nn::codec functions replaced (48 kHz stereo, Opus → silence)", n);
+ }
+ 
+ }  // namespace hos

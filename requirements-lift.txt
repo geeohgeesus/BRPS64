@@ -1,0 +1,5 @@
+# Modules the SpaceAnimalsRecomp lift imports. Versions match recomp/launcher/outils.py
+# at commit c2b720d306d9d84173713f5d8e90ad5f6e8140f2.
+zstandard==0.25.0
+lz4==4.4.5
+capstone==5.0.7

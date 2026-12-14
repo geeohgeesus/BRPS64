@@ -1,0 +1,20 @@
+--- a/shaders/nvshader.py
++++ b/shaders/nvshader.py
+@@ -7,7 +7,7 @@
+ 
+ Les fichiers analysés proviennent de RECOMP_DUMP_SHADERS (build/full/shaders/, privé).
+ """
+-import hashlib
++import _brtools
+ import os
+ import struct
+ 
+@@ -40,7 +40,7 @@
+             self.kind = "comp"
+             self.sph = b""
+             self.insns_bytes = self.raw
+-        self.hash = hashlib.sha1(self.raw).hexdigest()[:16]
++        self.hash = _brtools.sha1_id(self.raw)
+ 
+     def words(self):
+         """Instructions (entier 128 bits, octets petit-boutistes)."""

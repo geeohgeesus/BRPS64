@@ -1,0 +1,2596 @@
+--- a/vk_render.cpp
++++ b/vk_render.cpp
+@@ -22,25 +22,26 @@
+ #define VK_USE_PLATFORM_WIN32_KHR
+ #include <vulkan/vulkan.h>
+ #else
+-// Linux : surface créée par SDL3 (present.cpp, gfx_vk_surface), libvulkan.so.1 chargée à l'exécution
+-#include "plat_linux.h"
+-#include <dlfcn.h>
+-#include <signal.h>
+-#include <sys/sysinfo.h>
+-#include <sys/wait.h>
+ #define VK_NO_PROTOTYPES
+-#include <vulkan/vulkan.h>
++#include "sar_gpu_platform.h"
++#include "display_surface.h"
++extern "C" void sar_gpu_surface_size(uint32_t, uint32_t);
++extern "C" uint64_t guest_discard_physical(uint64_t, uint64_t);
++extern "C" void sar_gpu_texture_presented(uint64_t);
+ typedef void* HWND;
+-inline HMODULE LoadLibraryW(const wchar_t*) {
+-    void* l = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_GLOBAL);
+-    return l ? l : dlopen("libvulkan.so", RTLD_NOW | RTLD_GLOBAL);
+-}
+-inline void* GetProcAddress(HMODULE m, const char* nom) { return dlsym(m, nom); }
++extern "C" PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance, const char*);
+ #endif
+ 
+ #include "gfx.h"
+ #include "nvn_exec.h"
+ #include "vk_render.h"
++#include "sar_texture_layout.h"
++#include "sar_texture_upload.h"
++#include "sar_memory_budget.h"
++#include <ps5platform/kernel.h>
++#include "sar_boot_ui.h"
++#include "debug_menu.h"
++#include "sar_prompt_images.h"
+ #include "record.h"
+ #include "settings.h"
+ #include "dlss.h"
+@@ -66,12 +67,14 @@
+ #include <fstream>
+ #include <functional>
+ #include <map>
++#include <memory>
+ #include <set>
+ #include <sstream>
+ #include <immintrin.h>   // désentrelacement (AVX2, écritures non temporelles)
+ #include <thread>
+ 
+ namespace hos {
++namespace nvn { bool compile_registered_shader(const std::string &hash); }
+ uint64_t mem_release_part(uint64_t addr, uint64_t size, uint64_t* id);   // memory.cpp : un morceau d'un rendu
+ extern std::atomic<uint64_t> g_campagne_ns;   // début de campagne (svc_fs.cpp), pour RECOMP_SNAPSHOT_CAMPAIGN
+ // Surveillance des blocages (2026-11-19, issues n° 38 et 33 : plus aucune image pendant 60 s puis arrêt par le chien de
+@@ -80,6 +83,18 @@
+ std::atomic<const char*> g_gpu_phase{"starting"};
+ std::atomic<uint64_t> g_gpu_images{0};
+ namespace vkr {
++static BarrelMode current_tv{};
++static VkExtent2D scene_viewport{}, reported_viewport{};
++static void br_report_modes(const VkDisplayModePropertiesKHR* available, uint32_t count, uint32_t selected) {
++    std::vector<BarrelMode> modes;
++    modes.reserve(count);
++    for (uint32_t i=0; i<count; ++i) {
++        const auto& p = available[i].parameters;
++        modes.push_back({p.visibleRegion.width,p.visibleRegion.height,p.refreshRate});
++    }
++    current_tv = modes[selected];
++    barrel_debug_set_modes(modes.data(),count,current_tv);
++}
+ struct Phase {
+     const char* avant;
+     explicit Phase(const char* p) : avant(g_gpu_phase.exchange(p)) {}
+@@ -152,6 +167,10 @@
+     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+     uint32_t w = 1, h = 1, layers = 1, levels = 1, nvnfmt = 0, target = 1;
+     bool initialized = false;
++    SarPendingTextureUpload retry_upload;
++    uint32_t material_first_mip = 0;
++    uint64_t retry_full_material = 0;
++    bool gpu_copy_destination = false;
+     // contenu écrit par le processeur (texture « packagée » du jeu) : désentrelacé au premier usage
+     uint64_t addr = 0;
+     uint32_t bpu = 4;                  // octets par unité : texel, ou bloc 4×4 compressé
+@@ -295,6 +314,7 @@
+     // et sortie (formats, mélange), sans shader, puis liaison rapide des quatre bibliothèques.
+     VkPipelineCache pcache = VK_NULL_HANDLE;
+     bool gpl = false;
++    bool cache_control = false;
+     std::unordered_map<uint64_t, VkPipeline> lib_vs, lib_fs, lib_vi, lib_fo, linked;
+     uint64_t pc_dirty = 0;                    // pipelines créés depuis la dernière sauvegarde du cache
+     std::chrono::steady_clock::time_point pc_saved = std::chrono::steady_clock::now();
+@@ -331,6 +351,7 @@
+     std::unordered_map<uint64_t, VkPipeline> cpipelines;                // module de calcul → pipeline
+     uint64_t frame_dispatches = 0;
+     VkImage gray = VK_NULL_HANDLE;
++    VkImageView fallback_sampled[7]{};
+     bool dummies = false;   // jeu de textures entièrement rempli de descripteurs factices valides
+     std::vector<std::pair<VkImage, VkImageAspectFlags>> att;   // cibles de la passe de rendu en cours
+     VkBuffer dbgbuf = VK_NULL_HANDLE;   // RECOMP_DBG_SSBO
+@@ -401,6 +422,30 @@
+     uint64_t ring_peak = 0;            // RECOMP_PERF : plus forte occupation de l'anneau par une soumission
+ };
+ Vk g;
++SarTexturePressure texture_pressure;
++SarDeferredSamples deferred_samples;
++// The game's texture keys are either a guest address or bit 63 plus a 32-bit id.
++// Bit 62 identifies a renderer-owned sampling image for the same texture.
++constexpr uint64_t material_tail_key = uint64_t(1) << 62;
++size_t resident_material_tails = 0;
++thread_local bool pipeline_memory_retry = false;
++thread_local VkPipelineCreateFlags pipeline_cache_flags = 0;
++SarPipelineRetries draw_retries, compute_retries;
++VkDeviceMemory compiler_workspace = VK_NULL_HANDLE;
++uint32_t compiler_workspace_type = UINT32_MAX;
++uint64_t next_workspace_check = 0;
++bool graphics_room(uint64_t bytes, uint64_t reserve);
++bool vram_usage(uint64_t* used, uint64_t* budget, uint64_t* shared_free = nullptr);
++constexpr uint64_t pipeline_reserve = sar::compiler_workspace_bytes;
++// Keep compiler workspace and one transfer block while admitting visible textures.
++uint64_t texture_headroom() {
++    return (compiler_workspace ? 0 : pipeline_reserve) + (8ull << 20);
++}
++
++void note_texture_failure(VkResult result) {
++    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY)
++        texture_pressure.request();
++}
+ std::mutex g_vk_lk;
+ 
+ constexpr uint32_t TEX_MAX = 16384, SAMP_MAX = 4096;
+@@ -594,9 +639,12 @@
+     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+     bi.size = size;
+     bi.usage = usage;
+-    VKCHK(vkCreateBuffer(g.dev, &bi, nullptr, b));
++    *b = VK_NULL_HANDLE;
++    *m = VK_NULL_HANDLE;
++    VkBuffer buffer = VK_NULL_HANDLE;
++    VKCHK(vkCreateBuffer(g.dev, &bi, nullptr, &buffer));
+     VkMemoryRequirements mr;
+-    vkGetBufferMemoryRequirements(g.dev, *b, &mr);
++    vkGetBufferMemoryRequirements(g.dev, buffer, &mr);
+     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+     ai.allocationSize = mr.size;
+     ai.memoryTypeIndex = mem_type(mr.memoryTypeBits, props);
+@@ -606,12 +654,25 @@
+         uint32_t t = mem_type(mr.memoryTypeBits, props | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+         if (t != UINT32_MAX) ai.memoryTypeIndex = t;
+     }
+-    VKCHK(vkAllocateMemory(g.dev, &ai, nullptr, m));
+-    VKCHK(vkBindBufferMemory(g.dev, *b, *m, 0));
++    VkDeviceMemory memory = VK_NULL_HANDLE;
++    VkResult rc = ai.memoryTypeIndex == UINT32_MAX ? VK_ERROR_FEATURE_NOT_PRESENT
++                                                   : vkAllocateMemory(g.dev, &ai, nullptr, &memory);
++    if (rc == VK_SUCCESS) rc = vkBindBufferMemory(g.dev, buffer, memory, 0);
++    if (rc != VK_SUCCESS) {
++        vkDestroyBuffer(g.dev, buffer, nullptr);
++        if (memory) vkFreeMemory(g.dev, memory, nullptr);
++        static unsigned failures = 0;
++        if (++failures <= 8 || failures % 1024 == 0)
++            HLOG("vk", "Buffer allocation failed: %llu KiB, usage 0x%x, result %d (failure %u)",
++                 (unsigned long long)(mr.size >> 10), (unsigned)usage, (int)rc, failures);
++        return false;
++    }
++    *b = buffer;
++    *m = memory;
+     return true;
+ }
+ 
+-bool create_swapchain(HWND hwnd, VkSwapchainKHR old = VK_NULL_HANDLE) {
++bool create_swapchain(HWND hwnd, VkSwapchainKHR old = VK_NULL_HANDLE, VkExtent2D required = {}) {
+     VkSurfaceCapabilitiesKHR caps;
+     VKCHK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.pd, g.surf, &caps));
+     g.hwnd = hwnd;
+@@ -663,6 +724,10 @@
+ #endif
+     VkExtent2D ext = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent
+                                                              : VkExtent2D{(uint32_t)rc.right, (uint32_t)rc.bottom};
++    if (required.width && required.height) {
++        if (caps.currentExtent.width == UINT32_MAX) ext = required;
++        if (ext.width != required.width || ext.height != required.height) return false;
++    }
+     VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+     ci.surface = g.surf;
+     ci.minImageCount = std::max(caps.minImageCount, 2u);
+@@ -684,13 +749,22 @@
+     }
+     ci.clipped = VK_TRUE;
+     ci.oldSwapchain = old;
+-    VKCHK(vkCreateSwapchainKHR(g.dev, &ci, nullptr, &g.sc));
+-    vkGetSwapchainImagesKHR(g.dev, g.sc, &n, nullptr);
+-    g.scimgs.resize(n);
+-    vkGetSwapchainImagesKHR(g.dev, g.sc, &n, g.scimgs.data());
++    VkSwapchainKHR created = VK_NULL_HANDLE;
++    VKCHK(vkCreateSwapchainKHR(g.dev, &ci, nullptr, &created));
++    n = 0;
++    VkResult images_result = vkGetSwapchainImagesKHR(g.dev, created, &n, nullptr);
++    std::vector<VkImage> images(n);
++    if (images_result == VK_SUCCESS && n)
++        images_result = vkGetSwapchainImagesKHR(g.dev, created, &n, images.data());
++    if (images_result != VK_SUCCESS || !n) {
++        vkDestroySwapchainKHR(g.dev, created, nullptr);
++        return false;
++    }
++    images.resize(n);
++    g.scimgs.swap(images);
++    g.sc = created;
+     g.scfmt = sf.format;
+     g.scext = ext;
+-    menu::vk::images_fenetre(g.scfmt, g.scimgs);   // menu en jeu (menu_vk.cpp) : vues des nouvelles images
+     {
+ #ifdef _WIN32
+         DEVMODEW dm{};
+@@ -711,6 +785,57 @@
+     }
+     HLOG("vk", "swapchain %ux%u, %u images, format %d", ext.width, ext.height, n, (int)sf.format);
+     return true;
++}
++
++// Apply a menu selection between presented frames. Keep the old surface available
++// for recovery, and release its buffers before allocating the new display images.
++static void apply_requested_output() {
++    BarrelMode wanted{};
++    const unsigned request = barrel_pending_output(&wanted);
++    if (!request) return;
++    if (wanted.width == current_tv.width && wanted.height == current_tv.height &&
++        wanted.millihertz == current_tv.millihertz) {
++        barrel_output_finished(request, wanted, 1);
++        return;
++    }
++    auto destroy_surface = (PFN_vkDestroySurfaceKHR)vkGetInstanceProcAddr(g.inst, "vkDestroySurfaceKHR");
++    VkSurfaceKHR candidate = VK_NULL_HANDLE;
++    VkExtent2D extent{};
++    VkResult result = destroy_surface ? sar_display_surface_exact(vkGetInstanceProcAddr, g.inst, g.pd,
++        {wanted.width, wanted.height}, wanted.millihertz, &candidate, &extent) : VK_ERROR_EXTENSION_NOT_PRESENT;
++    VkBool32 supported = VK_FALSE;
++    if (result == VK_SUCCESS) result = vkGetPhysicalDeviceSurfaceSupportKHR(g.pd, g.qf, candidate, &supported);
++    if (result == VK_SUCCESS && !supported) result = VK_ERROR_INCOMPATIBLE_DISPLAY_KHR;
++    if (result == VK_SUCCESS) result = vkDeviceWaitIdle(g.dev);
++    if (result != VK_SUCCESS) {
++        if (candidate) destroy_surface(g.inst, candidate, nullptr);
++        HLOG("vk", "TV mode %ux%u at %u mHz unavailable (%d)", wanted.width, wanted.height, wanted.millihertz, (int)result);
++        barrel_output_finished(request, wanted, 0);
++        return;
++    }
++    VkSurfaceKHR previous = g.surf;
++    for (VkSemaphore semaphore : g.sem_img) vkDestroySemaphore(g.dev, semaphore, nullptr);
++    g.sem_img.clear();
++    if (g.sc) vkDestroySwapchainKHR(g.dev, g.sc, nullptr);
++    g.sc = VK_NULL_HANDLE;
++    g.scimgs.clear();
++    g.surf = candidate;
++    g.sc_stale = false;
++    if (create_swapchain(g.hwnd, VK_NULL_HANDLE, extent)) {
++        destroy_surface(g.inst, previous, nullptr);
++        current_tv = wanted;
++        sar_gpu_surface_size(extent.width, extent.height);
++        HLOG("vk", "Applied TV mode %ux%u at %u mHz", extent.width, extent.height, wanted.millihertz);
++        barrel_output_finished(request, wanted, 1);
++    } else {
++        g.surf = previous;
++        destroy_surface(g.inst, candidate, nullptr);
++        g.sc_stale = false;
++        const bool restored = create_swapchain(g.hwnd, VK_NULL_HANDLE, {current_tv.width, current_tv.height});
++        g.sc_stale = !restored;
++        HLOG("vk", "TV mode rejected. Previous presentation %s", restored ? "restored" : "queued for retry");
++        barrel_output_finished(request, wanted, 0);
++    }
+ }
+ 
+ bool create_layouts() {
+@@ -866,9 +991,7 @@
+         gfx_screen_size(&largeur, &hauteur);
+     }
+ #endif
+-    HMODULE lib = LoadLibraryW(L"vulkan-1.dll");   // gardée chargée : le jeu s'en sert ensuite
+-    if (!lib) return false;
+-    const auto gipa = (PFN_vkGetInstanceProcAddr)(void*)GetProcAddress(lib, "vkGetInstanceProcAddr");
++    const auto gipa = vk_icdGetInstanceProcAddr;
+     const auto creer = gipa ? (PFN_vkCreateInstance)gipa(nullptr, "vkCreateInstance") : nullptr;
+     if (!creer) return false;
+     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+@@ -915,13 +1038,8 @@
+ extern thread_local bool t_vbw_muet;
+ namespace {
+ 
+-bool init(HWND hwnd) {
+-    g.lib = LoadLibraryW(L"vulkan-1.dll");
+-    if (!g.lib) {
+-        HLOG("vk", "vulkan-1.dll not found");
+-        return false;
+-    }
+-    vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)(void*)GetProcAddress(g.lib, "vkGetInstanceProcAddr");
++bool init(HWND hwnd, bool display) {
++    vkGetInstanceProcAddr = vk_icdGetInstanceProcAddr;
+ #define LOADG(n) n = (PFN_##n)vkGetInstanceProcAddr(nullptr, #n);
+     VK_GLOBAL(LOADG)
+ #undef LOADG
+@@ -931,14 +1049,15 @@
+ #ifdef _WIN32
+     std::vector<const char*> iext = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+ #else
+-    std::vector<const char*> iext;   // extensions de surface de la fenêtre SDL (X11 ou Wayland)
+-    if (hwnd && !gfx_vk_extensions(iext)) {
+-        HLOG("vk", "no Vulkan surface extensions from SDL");
+-        return false;
+-    }
++    std::vector<const char*> iext;
++#if defined(HOST_BUILD) && !defined(PS5_TARGET)
++    if (display) iext = {VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME};
++#else
++    if (display) iext = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_DISPLAY_EXTENSION_NAME};
++#endif
+ #endif
+     // DLSS (dlss.cpp) : pas pour la précompilation des pipelines (sans fenêtre)
+-    const bool avec_dlss = hwnd && dlss::modele_demande();
++    const bool avec_dlss = display && dlss::modele_demande();
+     if (avec_dlss) {   // extensions d'instance demandées par NGX, s'il y en a
+         uint32_t ni = 0;
+         vkEnumerateInstanceExtensionProperties(nullptr, &ni, nullptr);
+@@ -982,19 +1101,32 @@
+     vkGetPhysicalDeviceMemoryProperties(g.pd, &g.memprops);
+     HLOG("vk", "GPU: %s (Vulkan %u.%u, %s)", g.props.deviceName, VK_API_VERSION_MAJOR(g.props.apiVersion),
+          VK_API_VERSION_MINOR(g.props.apiVersion), nommee ? "chosen in the settings" : "automatic choice");
+-    if (hwnd) {   // sans fenêtre : précompilation des pipelines (recomp_main --precompile)
++    if (display) {
+ #ifdef _WIN32
+         VkWin32SurfaceCreateInfoKHR si{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
+         si.hinstance = GetModuleHandleW(nullptr);
+         si.hwnd = hwnd;
+         VKCHK(vkCreateWin32SurfaceKHR(g.inst, &si, nullptr, &g.surf));
+ #else
+-        uint64_t surf = 0;
+-        if (!gfx_vk_surface((void*)g.inst, (void*)vkGetInstanceProcAddr, &surf)) {
+-            HLOG("vk", "SDL_Vulkan_CreateSurface failed");
+-            return false;
+-        }
+-        g.surf = (VkSurfaceKHR)surf;
++        int w = 0, h = 0;
++        gfx_window_pixels(&w, &h);
++        VkExtent2D chosen{(uint32_t)w, (uint32_t)h};
++#if defined(HOST_BUILD) && !defined(PS5_TARGET)
++        const auto headless = (PFN_vkCreateHeadlessSurfaceEXT)vkGetInstanceProcAddr(g.inst, "vkCreateHeadlessSurfaceEXT");
++        if (!headless) return false;
++        VkHeadlessSurfaceCreateInfoEXT ci{VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
++        VKCHK(headless(g.inst, &ci, nullptr, &g.surf));
++        HLOG("vk", "using a headless Vulkan presentation surface for the host test");
++#else
++        const auto preferred = barrel_debug_preference().output;
++        const VkExtent2D requested = preferred.width ? VkExtent2D{preferred.width,preferred.height}
++                                                     : VkExtent2D{(uint32_t)w,(uint32_t)h};
++        VKCHK(sar_display_surface_report(vkGetInstanceProcAddr, g.inst, g.pd, requested,
++                                         preferred.millihertz ? preferred.millihertz : 60000,
++                                         &g.surf, &chosen, br_report_modes));
++        HLOG("vk", "using the PS5 display at %ux%u", chosen.width, chosen.height);
++#endif
++        sar_gpu_surface_size(chosen.width, chosen.height);
+ #endif
+     }
+     vkGetPhysicalDeviceQueueFamilyProperties(g.pd, &n, nullptr);
+@@ -1002,8 +1134,8 @@
+     vkGetPhysicalDeviceQueueFamilyProperties(g.pd, &n, qfs.data());
+     g.qf = UINT32_MAX;
+     for (uint32_t i = 0; i < n; i++) {
+-        VkBool32 pres = hwnd ? VK_FALSE : VK_TRUE;
+-        if (hwnd) vkGetPhysicalDeviceSurfaceSupportKHR(g.pd, i, g.surf, &pres);
++        VkBool32 pres = display ? VK_FALSE : VK_TRUE;
++        if (display) vkGetPhysicalDeviceSurfaceSupportKHR(g.pd, i, g.surf, &pres);
+         if ((qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && pres) {
+             g.qf = i;
+             break;
+@@ -1062,6 +1194,12 @@
+     rb2.robustImageAccess2 = VK_TRUE;
+     rb2.pNext = g.depth_clip_control ? &dcc : nullptr;
+     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
++    VkPhysicalDeviceVulkan13Features supported13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
++    VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
++    supported.pNext = &supported13;
++    vkGetPhysicalDeviceFeatures2(g.pd, &supported);
++    f13.pipelineCreationCacheControl = supported13.pipelineCreationCacheControl;
++    g.cache_control = f13.pipelineCreationCacheControl;
+     f13.dynamicRendering = VK_TRUE;
+     f13.synchronization2 = VK_TRUE;
+     f13.shaderDemoteToHelperInvocation = VK_TRUE;   // capacité émise par glslang pour certains shaders de fragments
+@@ -1126,7 +1264,7 @@
+     VkPhysicalDeviceCooperativeMatrixFeaturesKHR fsr_cm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+     VkPhysicalDeviceShaderFloat8FeaturesEXT fsr_f8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
+ #endif
+-    if (hwnd && fsr::prevu()) {   // FSR d'AMD (fsr.cpp) : ses shaders prennent, si la carte les offre, les demi-flottants,
++    if (display && fsr::prevu()) {   // FSR d'AMD (fsr.cpp) : ses shaders prennent, si la carte les offre, les demi-flottants,
+         // les entiers courts et le produit scalaire entier (réseau de neurones du FSR 4)
+         VkPhysicalDeviceVulkan13Features q13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+         VkPhysicalDeviceVulkan12Features q12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+@@ -1232,7 +1370,7 @@
+     if (!load_device_fns()) return false;
+     vkGetDeviceQueue(g.dev, g.qf, 0, &g.q);
+     if (avec_dlss) dlss::init(g.inst, g.pd, g.dev, vkGetInstanceProcAddr, vkGetDeviceProcAddr);
+-    if (hwnd && !dlss::pret())   // FSR d'AMD, s'il est demandé (fsr.cpp)
++    if (display && !dlss::pret())   // FSR d'AMD, s'il est demandé (fsr.cpp)
+         fsr::init(g.inst, g.pd, g.dev, vkGetInstanceProcAddr, vkGetDeviceProcAddr);
+     VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+     VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+@@ -1244,13 +1382,13 @@
+     HLOG("vk", "uniform buffers: alignment %llu, max size %u, %u per stage",
+          (unsigned long long)g.ubo_align, p2.properties.limits.maxUniformBufferRange,
+          p2.properties.limits.maxPerStageDescriptorUniformBuffers);
+-    if (hwnd) {   // menu en jeu (menu.h, F1) : dessiné sur les images de la fenêtre, à la présentation
++    if (display) {   // menu en jeu (menu.h, F1) : dessiné sur les images de la fenêtre, à la présentation
+         menu::vk::Acces acces;
+         acces.inst = g.inst, acces.pd = g.pd, acces.dev = g.dev, acces.famille = g.qf, acces.file = g.q;
+         acces.gipa = vkGetInstanceProcAddr, acces.gdpa = vkGetDeviceProcAddr, acces.en_vol = Vk::NSLOT;
+         menu::vk::init(acces);
+     }
+-    if (hwnd && !create_swapchain(hwnd) && !g.sc_stale) return false;
++    if (display && !create_swapchain(hwnd) && !g.sc_stale) return false;
+     if (!create_layouts()) return false;
+     // emplacements de soumission (voir Vk::Slot) et sémaphore chronologique des soumissions
+     VkSemaphoreTypeCreateInfo sti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+@@ -1320,24 +1458,29 @@
+     return entiers;
+ }
+ 
+-// Budget des imports : RECOMP_IMPORT_MAX_MO (essais), sinon 40 % de la RAM du PC.
+-uint64_t import_budget() {
+-    static const uint64_t budget = [] {
+-        if (!settings().memory_saver) return (uint64_t)UINT64_MAX;   // recomp.ini : comme en 1.0.2, rien n'est rendu
+-        if (const char* e = getenv("RECOMP_IMPORT_MAX_MO")) return (uint64_t)strtoull(e, nullptr, 10) << 20;
+-#ifdef _WIN32
+-        MEMORYSTATUSEX ms{};
+-        ms.dwLength = sizeof ms;
+-        GlobalMemoryStatusEx(&ms);
+-        return (uint64_t)(ms.ullTotalPhys * 0.4);
+-#else
+-        struct sysinfo si{};
+-        sysinfo(&si);
+-        return (uint64_t)((double)si.totalram * si.mem_unit * 0.4);
+-#endif
++// Imports alias guest pages. Bound retained windows by the budget the driver
++// currently grants the title. Recently submitted windows keep their full lifetime.
++std::atomic<uint64_t> import_limit{UINT64_MAX};
++void update_import_limit(uint64_t driver_budget) {
++    if (!settings().memory_saver) return;
++    if (!driver_budget && import_limit.load(std::memory_order_relaxed) != UINT64_MAX) return;
++    uint64_t heap_bytes = 0;
++    for (uint32_t i = 0; i < g.memprops.memoryHeapCount; ++i) {
++        const auto& heap = g.memprops.memoryHeaps[i];
++        if (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) heap_bytes = std::max<uint64_t>(heap_bytes, heap.size);
++    }
++    const uint64_t capacity = driver_budget && heap_bytes ? std::min(driver_budget, heap_bytes)
++                                                          : std::max(driver_budget, heap_bytes);
++    if (!capacity) return;
++    static const uint64_t user_cap = []() -> uint64_t {
++        const char* value = getenv("RECOMP_IMPORT_MAX_MO");
++        if (!value) return UINT64_MAX;
++        const uint64_t mib = strtoull(value, nullptr, 10);
++        return std::min<uint64_t>(mib, UINT64_MAX >> 20) << 20;
+     }();
+-    return budget;
+-}
++    import_limit.store(std::min(user_cap, capacity / 5 * 2), std::memory_order_relaxed);
++}
++uint64_t import_budget() { return import_limit.load(std::memory_order_relaxed); }
+ 
+ // Retire un import : ses objets Vulkan sont détruits quand le GPU a fini le travail déjà enregistré (begin_frame).
+ void retire_import(size_t i) {
+@@ -1390,7 +1533,7 @@
+     t_vbw_muet = true;   // engagement seulement : rien n'est écrit (RECOMP_VB_VRAM)
+     const bool engagee = mem_ensure(base, size);
+     t_vbw_muet = false;
+-    if (!engagee) return refus("not enough PC memory", 0);
++    if (!engagee) return refus("guest range is not committed", 0);
+     VkMemoryHostPointerPropertiesEXT hpp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+     VkResult r = vkGetMemoryHostPointerPropertiesEXT(g.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                                                      (void*)base, &hpp);
+@@ -1458,9 +1601,9 @@
+     return nullptr;
+ }
+ 
+-PoolBuf* find_import(uint64_t addr, uint64_t size) {
++PoolBuf* find_import(uint64_t addr, uint64_t size, bool compute_window = false) {
+     if (!size) size = 1;
+-    if (PoolBuf* p = import_existant(addr, size)) {
++    if (PoolBuf* p = compute_window ? nullptr : import_existant(addr, size)) {
+         p->last = g.cur_frame;
+         return p;
+     }
+@@ -1479,7 +1622,7 @@
+     if (!ok) return nullptr;
+     if (addr + size > found.storage + found.size) {
+         size = found.storage + found.size - addr;
+-        if (PoolBuf* p = import_existant(addr, size)) {
++        if (PoolBuf* p = compute_window ? nullptr : import_existant(addr, size)) {
+             p->last = g.cur_frame;
+             return p;
+         }
+@@ -1487,9 +1630,17 @@
+     const uint64_t pbase = found.storage & ~(g.host_align - 1);
+     const uint64_t pend = (found.storage + found.size + g.host_align - 1) & ~(g.host_align - 1);
+     uint64_t base = pbase, end = pend;
+-    if (!imports_entiers() && pend - pbase > IMPORT_WHOLE_MAX) {   // grand pool : les fenêtres de 32 Mo touchées
+-        base = std::max(pbase, addr & ~(IMPORT_CELL - 1));
+-        end = std::min(pend, (addr + size + IMPORT_CELL - 1) & ~(IMPORT_CELL - 1));
++    // Vertex, index and uniform commands supply their full byte ranges.
++    // Compute shaders also follow pointers, so retain their original wider coverage.
++    const uint64_t cell = std::max<uint64_t>(g.host_align, compute_window ? IMPORT_CELL : 4ull << 20);
++    const uint64_t whole = compute_window ? IMPORT_WHOLE_MAX : cell;
++    if (!imports_entiers() && pend - pbase > whole) {
++        base = std::max(pbase, addr & ~(cell - 1));
++        end = std::min(pend, (addr + size + cell - 1) & ~(cell - 1));
++    }
++    if (PoolBuf* existing = import_existant(base, end - base)) {
++        existing->last = g.cur_frame;
++        return existing;
+     }
+     return import_range(base, end - base, found);
+ }
+@@ -1523,6 +1674,7 @@
+         if (it == g.images.end()) continue;
+         bytes += it->second.bytes;
+         if (it->second.refs == 0) g.unref_bytes -= std::min(g.unref_bytes, it->second.bytes);
++        if (it->second.material_first_mip) --resident_material_tails;
+         g.dead_images.emplace_back(serial, std::move(it->second));
+         g.images.erase(it);
+         g.images_freed++;
+@@ -1550,7 +1702,7 @@
+ // RECOMP_UNREF_CAP_MO : plafond en Mo (essais : mesurer ce que ce cache évite vraiment de renvoyer au GPU).
+ const uint64_t UNREF_CAP = [] {
+     const char* e = getenv("RECOMP_UNREF_CAP_MO");
+-    return (e ? strtoull(e, nullptr, 10) : 1536ull) << 20;
++    return (e ? strtoull(e, nullptr, 10) : 256ull) << 20;
+ }();
+ void evict_unreferenced(uint64_t cap = UNREF_CAP) {
+     if (g.unref_bytes <= cap) return;
+@@ -1690,7 +1842,7 @@
+ // Fenêtre importée qui couvre la plage, marquée « calcul » (nullptr : hors des pools, ou import refusé).
+ PoolBuf* glob_fenetre(uint64_t addr, uint64_t size) {
+     if (!addr) return nullptr;
+-    PoolBuf* p = find_import(addr, size ? size : 4);
++    PoolBuf* p = find_import(addr, size ? size : 4, true);
+     if (p) p->calc = true;
+     return p;
+ }
+@@ -1782,6 +1934,9 @@
+ 
+ void imports_init() {
+     glob_creer_retour();
++    uint64_t used, budget;
++    vram_usage(&used, &budget);
++    update_import_limit(budget);
+     if (imports_entiers()) {
+         HLOG("vk", "game memory imports: memory saver off (recomp.ini), whole pools as in 1.0.2, no budget");
+         return;
+@@ -2014,21 +2169,17 @@
+ #endif  // _WIN32
+ 
+ std::string ram_text() {
+-    PROCESS_MEMORY_COUNTERS pmc{};
+-    pmc.cb = sizeof pmc;
+-    K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc);
+-    uint64_t blocs = 0, octets = 0, reserves = 0;
+-    mem_lazy_stats(&blocs, &octets, &reserves);
+-    size_t calc = 0;
+-    for (auto& p : g.pools) calc += p.calc;
+-    char b[400];
+-    snprintf(b, sizeof b,
+-             "%.2f GB in RAM, %.2f GB committed; game memory: %.2f GB reserved on demand, %.2f GB committed at first "
+-             "access; imports: %.0f MB in %zu windows (%zu for computes), %llu released, %llu refusals",
+-             pmc.WorkingSetSize / 1073741824.0, pmc.PagefileUsage / 1073741824.0, reserves / 1073741824.0,
+-             octets / 1073741824.0, g.imported / 1048576.0, g.pools.size(), calc, (unsigned long long)g.imports_evinces,
+-             (unsigned long long)g.imports_refuses);
+-    return b;
++    size_t compute = 0;
++    for (const auto& window : g.pools) compute += window.calc;
++    char message[296];
++    snprintf(message, sizeof message,
++             "guest committed %llu/%llu MiB, direct allocation headroom %llu MiB; "
++             "imports %llu/%llu MiB in %zu windows (%zu compute), %llu released, %llu refused",
++             (unsigned long long)(guest_committed() >> 20), (unsigned long long)(guest_commit_budget() >> 20),
++             (unsigned long long)(ps5_direct_headroom() >> 20), (unsigned long long)(g.imported >> 20),
++             (unsigned long long)(import_budget() >> 20), g.pools.size(), compute,
++             (unsigned long long)g.imports_evinces, (unsigned long long)g.imports_refuses);
++    return message;
+ }
+ 
+ // ================================================================ blocages GPU
+@@ -2112,7 +2263,7 @@
+ // valeur du sémaphore chronologique atteinte par le GPU (toutes les soumissions jusqu'à elle sont finies)
+ uint64_t gpu_done_serial() {
+     uint64_t v = 0;
+-    if (g.timeline && vkGetSemaphoreCounterValue(g.dev, g.timeline, &v) != VK_SUCCESS) return ~0ull;   // périphérique perdu
++    if (g.timeline && vkGetSemaphoreCounterValue(g.dev, g.timeline, &v) != VK_SUCCESS) return 0;
+     return v;
+ }
+ std::atomic<uint64_t> g_wait_us{0};   // RECOMP_PERF : attentes du GPU par le thread de traduction
+@@ -2128,13 +2279,24 @@
+     wi.pValues = &val;
+     VkResult r;
+     bool hung = false;
+-    while ((r = vkWaitSemaphores(g.dev, &wi, 1000000000ull)) == VK_TIMEOUT)
++    for (;;) {
++        r = vkWaitSemaphores(g.dev, &wi, 1000000000ull);
++        if (r == VK_ERROR_OUT_OF_HOST_MEMORY || r == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
++            if (gpu_done_serial() >= val) {
++                r = VK_SUCCESS;
++                break;
++            }
++            std::this_thread::sleep_for(std::chrono::milliseconds(2));
++            continue;
++        }
++        if (r != VK_TIMEOUT) break;
+         if (!g.hang_logged) {
+             g.hang_logged = hung = true;
+             HLOG("vk", "GPU not responding for 1 s (%s, frame %llu, last program '%s'); shaders in the batch (* = never completed before):%s",
+                  where, (unsigned long long)g.cur_frame, g.last_label.c_str(), batch_desc().c_str());
+             report_lost();   // marqueurs atteints pendant le blocage
+         }
++    }
+     if (hung) {
+         HLOG("vk", "stuck wait ended: result %d", (int)r);
+         report_lost();
+@@ -2223,6 +2385,7 @@
+                          dummy_view(ic, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 6)};
+     std::vector<VkDescriptorImageInfo> ii(TEX_MAX);
+     for (uint32_t k = 0; k < 7; k++) {
++        g.fallback_sampled[k] = sv[k];
+         if (!sv[k]) continue;
+         for (auto& x : ii) x = {VK_NULL_HANDLE, sv[k], VK_IMAGE_LAYOUT_GENERAL};
+         VkWriteDescriptorSet ws{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+@@ -2295,28 +2458,9 @@
+     }();
+     return v;
+ }
+-// Mémoire validable libre du PC, relevée toutes les 60 images (memory_saver) : 0 au-delà de 5 Go, 1 sous 5 Go, 2 sous
+-// 3 Go — les mêmes seuils que le cache des images sans objet. Les parties de l'utilisateur tournent souvent au niveau
+-// 1 (≈ 2 à 3 Go libres en jeu) : à ce niveau, la réserve et la file des rendus différés sont réduites, pas vidées.
++// The renderer samples both pools once per second at the 60 fps target.
+ int g_memoire_niveau = 0;
+ uint64_t arene_octets();
+-// Hystérésis (2026-11-20, revue de la PR) : le niveau descend dès que la mémoire libre passe sous un seuil, mais ne
+-// remonte qu'avec une marge au-dessus : 3,5 Go pour quitter le niveau 2 ; pour revenir au niveau 0, 5 Go plus la taille
+-// de l'arène de transit plus 0,25 Go. Sans marge, près de 5 Go, l'arène se recréait (512 Mo pris), faisait repasser le
+-// PC sous 5 Go, était détruite, et ainsi de suite toutes les ~10 s ; la réserve de tampons changeait de taille avec.
+-// Avec la marge, l'arène recréée laisse encore au moins 5,25 Go libres. RECOMP_MEM_NO_HYSTERESIS=1 : sans marge.
+-void memoire_niveau_suivre(double libre) {
+-    static const bool sans_marge = getenv("RECOMP_MEM_NO_HYSTERESIS") != nullptr;
+-    const int brut = libre < 3.0 ? 2 : libre < 5.0 ? 1 : 0;
+-    if (sans_marge || brut >= g_memoire_niveau) {
+-        g_memoire_niveau = brut;
+-        return;
+-    }
+-    int n = g_memoire_niveau;
+-    if (n == 2 && libre >= 3.5) n = 1;
+-    if (n == 1 && libre >= 5.25 + arene_octets() / 1073741824.0) n = 0;
+-    g_memoire_niveau = n;
+-}
+ uint64_t transit_reserve_max() { return g_memoire_niveau >= 2 ? 0 : g_memoire_niveau == 1 ? 64ull << 20 : transit_reserve_n0(); }
+ uint64_t transit_classe_max() { return g_memoire_niveau == 0 && transit_reserve_n0() > TRANSIT_RESERVE_MAX ? TRANSIT_CLASSE_ABS : TRANSIT_CLASSE_MAX; }
+ uint64_t transit_garde() { return g_memoire_niveau == 0 && transit_reserve_n0() > TRANSIT_RESERVE_MAX ? 36000 : 600; }
+@@ -2333,7 +2477,7 @@
+     VkBuffer b = VK_NULL_HANDLE;
+     VkDeviceMemory m = VK_NULL_HANDLE;
+     uint8_t* p = nullptr;
+-    uint64_t taille = 0, pris = 0, detruite = 0;
++    uint64_t taille = 0, pris = 0;
+     std::map<uint64_t, uint64_t> trous;   // décalage → longueur
+     std::atomic<bool> pret{false};
+     bool echec = false;
+@@ -2350,8 +2494,7 @@
+ }
+ void arene_creer() {
+     const uint64_t t = arene_octets();
+-    if (g_arene.b || g_arene.echec || !t || g_memoire_niveau != 0) return;
+-    if (g_arene.detruite && g.cur_frame < g_arene.detruite + 600) return;
++    if (g_arene.b || g_arene.echec || !t) return;
+     VkBuffer b;
+     VkDeviceMemory m;
+     if (!make_buffer(t, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+@@ -2380,15 +2523,6 @@
+         HLOG("vk", "texture staging arena: %llu MB ready (pages touched in %.0f ms, off the GPU thread)",
+              (unsigned long long)(t >> 20), hz_ns(t0) / 1e6);
+     }).detach();
+-}
+-void arene_detruire() {
+-    if (!g_arene.b || !g_arene.pret.load(std::memory_order_acquire) || g_arene.pris) return;
+-    vkDestroyBuffer(g.dev, g_arene.b, nullptr);
+-    vkFreeMemory(g.dev, g_arene.m, nullptr);
+-    g_arene.b = VK_NULL_HANDLE, g_arene.m = VK_NULL_HANDLE, g_arene.p = nullptr;
+-    g_arene.trous.clear();
+-    g_arene.detruite = g.cur_frame;
+-    HLOG("vk", "texture staging arena released (less than 5 GB of commit free or memory refused)");
+ }
+ bool arene_prendre(uint64_t octets, Vk::Staging* st) {
+     if (!g_arene.b || !g_arene.pret.load(std::memory_order_acquire)) return false;
+@@ -2420,25 +2554,51 @@
+     g_arene.trous[off] = len;
+ }
+ 
++void free_done_staging();
++
++bool take_idle_staging(uint64_t needed, uint64_t largest, Vk::Staging* st) {
++    const auto i = sar_idle_staging_fit(g_transit_libres, needed, largest);
++    if (i == g_transit_libres.size()) return false;
++    *st = g_transit_libres[i].s;
++    g_transit_reserve -= st->taille;
++    g_transit_libres[i] = g_transit_libres.back();
++    g_transit_libres.pop_back();
++    ++g_transit_repris;
++    return true;
++}
++
++void release_idle_staging() {
++    for (const auto& idle : g_transit_libres) {
++        vkDestroyBuffer(g.dev, idle.s.b, nullptr);
++        vkFreeMemory(g.dev, idle.s.m, nullptr);
++    }
++    g_transit_libres.clear();
++    g_transit_reserve = 0;
++}
++
+ bool transit_prendre(uint64_t octets, Vk::Staging* st) {
+     static const bool sans = getenv("RECOMP_NO_STAGING_POOL") != nullptr;
+     if (arene_prendre(octets, st)) return true;
+     uint64_t taille = 64ull << 10;
+     while (taille < octets) taille <<= 1;
+-    if (sans || taille > transit_classe_max()) taille = octets;   // tampon à part
+-    else
+-        for (size_t i = g_transit_libres.size(); i-- > 0;)
+-            if (g_transit_libres[i].s.taille == taille) {
+-                *st = g_transit_libres[i].s;
+-                g_transit_reserve -= taille;
+-                g_transit_libres[i] = g_transit_libres.back();
+-                g_transit_libres.pop_back();
+-                g_transit_repris++;
+-                return true;
+-            }
+-    if (!make_buffer(taille, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+-                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &st->b, &st->m))
+-        return false;
++    if (sans || taille > transit_classe_max()) taille = octets;
++    else if (take_idle_staging(taille, taille, st)) return true;
++
++    auto allocate = [&](uint64_t bytes) {
++        return make_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
++                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
++                           &st->b, &st->m);
++    };
++    if (!allocate(taille)) {
++        // First reclaim signalled transfers. A larger idle buffer can service
++        // this copy without another allocation. In-flight buffers stay fenced.
++        free_done_staging();
++        if (!sans && take_idle_staging(octets, UINT64_MAX, st)) return true;
++        if (arene_prendre(octets, st)) return true;
++        release_idle_staging();
++        taille = octets;
++        if (!allocate(taille)) return false;
++    }
+     st->taille = taille;
+     st->p = nullptr;
+     static bool dit = false;   // type de mémoire des tampons de transit, une fois (mise en cache ou combinée en écriture)
+@@ -2482,10 +2642,10 @@
+ void transit_tailler() {
+     static int pression_vue = 0;
+     const int pression = mem_pression();
+-    const bool tout = pression != pression_vue || g_memoire_niveau >= 2;
++    const bool tout = pression > pression_vue || g_memoire_niveau >= 2;
+     pression_vue = pression;
+-    if (tout || g_memoire_niveau >= 1) arene_detruire();
+-    else arene_creer();
++    // The PS5 uses its transfer reserve even when new allocations are refused.
++    arene_creer();
+     if (g_transit_libres.empty() || (!tout && g.cur_frame % 60)) return;
+     for (size_t i = g_transit_libres.size(); i-- > 0;) {
+         const TransitLibre& t = g_transit_libres[i];
+@@ -2561,7 +2721,7 @@
+     static const bool on = getenv("RECOMP_PERF") || gpu_profile_auto();
+     return on;
+ }
+-double frame_budget_ms() { return 1000.0 / std::max(1, settings().refresh_rate); }
++double frame_budget_ms() { return 1000.0 / std::max(1, barrel_active_fps()); }
+ void ft_collect(Vk::Slot& s) {
+     if (!s.ft_written) return;
+     s.ft_written = false;
+@@ -2612,16 +2772,70 @@
+ // textures du jeu (packagées ou compressées, 16 Mo au plus) sont taillées dans des blocs de 64 Mo : premier trou
+ // assez grand, trous voisins fusionnés au retour ; un seul bloc vide est gardé. RECOMP_NO_IMAGE_BLOCKS=1 : une
+ // allocation par image, comme avant.
+-constexpr uint64_t VRAM_BLOC = 64ull << 20, VRAM_BLOC_IMAGE_MAX = 16ull << 20;
++// A small resident texture must not pin a 64 MiB block on this shared heap.
++constexpr uint64_t VRAM_BLOC = sar_material_block, VRAM_BLOC_IMAGE_MAX = VRAM_BLOC;
+ struct BlocVram {
+     VkDeviceMemory mem = VK_NULL_HANDLE;
+     uint32_t type = 0;
+     uint64_t utilise = 0;
++    bool visible_reserve = false;
++    bool tail_only = false;
+     std::map<uint64_t, uint64_t> trous;   // décalage → taille
+ };
+ std::vector<BlocVram> g_blocs_vram;
+ uint64_t g_blocs_vram_n = 0;
+-bool vram_prendre(uint32_t type, uint64_t taille, uint64_t align, VkDeviceMemory* mem, int32_t* bloc, uint64_t* off) {
++size_t allocate_texture_block(uint32_t type, bool reserve, bool tail_only = false) {
++    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++    ai.allocationSize = VRAM_BLOC;
++    ai.memoryTypeIndex = type;
++    BlocVram block;
++    block.type = type;
++    block.visible_reserve = reserve;
++    block.tail_only = tail_only;
++    if (vkAllocateMemory(g.dev, &ai, nullptr, &block.mem) != VK_SUCCESS) return SIZE_MAX;
++    block.trous[0] = VRAM_BLOC;
++    size_t i = 0;
++    while (i < g_blocs_vram.size() && g_blocs_vram[i].mem) ++i;
++    if (i == g_blocs_vram.size()) g_blocs_vram.push_back(std::move(block));
++    else g_blocs_vram[i] = std::move(block);
++    return i;
++}
++
++// The compiler spends this reservation during busy scenes. Recover it between
++// scenes only when the shared heap can also leave room for game allocations.
++void replenish_compiler_workspace() {
++    if (compiler_workspace || compiler_workspace_type == UINT32_MAX || g.cur_frame < next_workspace_check) return;
++    next_workspace_check = g.cur_frame + 120;
++    uint64_t used = 0, budget = 0;
++    if (!vram_usage(&used, &budget) || !budget || !sar_gpu_room(used, budget, pipeline_reserve, 160ull << 20)) return;
++    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++    ai.memoryTypeIndex = compiler_workspace_type;
++    ai.allocationSize = pipeline_reserve;
++    VkDeviceMemory reserved = VK_NULL_HANDLE;
++    if (vkAllocateMemory(g.dev, &ai, nullptr, &reserved) == VK_SUCCESS) {
++        compiler_workspace = reserved;
++        HLOG("vk", "Reserved 64 MiB of compiler workspace at frame %llu", (unsigned long long)g.cur_frame);
++    }
++}
++
++void prepare_visible_texture_blocks(uint32_t type) {
++    static bool prepared = false;
++    if (prepared) return;
++    prepared = true;
++    compiler_workspace_type = type;
++    replenish_compiler_workspace();
++    uint64_t used = 0, budget = 0;
++    const uint64_t wanted = 6 * VRAM_BLOC + (compiler_workspace ? 0 : pipeline_reserve);
++    if (!vram_usage(&used, &budget) || !sar_gpu_room(used, budget, wanted, 256ull << 20)) return;
++    unsigned blocks = 0;
++    // Keep two of the six blocks for small, real mip chains so a few large
++    // materials cannot consume every byte reserved for visible geometry.
++    while (blocks < 6 && allocate_texture_block(type, true, blocks < 2) != SIZE_MAX) ++blocks;
++    HLOG("vk", "Reserved %llu KiB for materials requested during a draw", (unsigned long long)(blocks * VRAM_BLOC >> 10));
++}
++
++bool vram_prendre(uint32_t type, uint64_t taille, uint64_t align, VkDeviceMemory* mem,
++                  int32_t* bloc, uint64_t* off, bool sampled, bool tail_only) {
+     align = std::max<uint64_t>(1, align);
+     auto essayer = [&](size_t i) {
+         BlocVram& b = g_blocs_vram[i];
+@@ -2639,19 +2853,23 @@
+         }
+         return false;
+     };
++    if (sampled) prepare_visible_texture_blocks(type);
+     for (size_t i = 0; i < g_blocs_vram.size(); i++)
+-        if (essayer(i)) return true;
+-    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+-    ai.allocationSize = VRAM_BLOC;
+-    ai.memoryTypeIndex = type;
+-    BlocVram nb;
+-    nb.type = type;
+-    if (vkAllocateMemory(g.dev, &ai, nullptr, &nb.mem) != VK_SUCCESS) return false;
+-    nb.trous[0] = VRAM_BLOC;
+-    size_t i = 0;
+-    while (i < g_blocs_vram.size() && g_blocs_vram[i].mem) i++;
+-    if (i == g_blocs_vram.size()) g_blocs_vram.push_back(nb);
+-    else g_blocs_vram[i] = nb;
++        if (!g_blocs_vram[i].visible_reserve && essayer(i)) return true;
++    const size_t i = graphics_room(VRAM_BLOC, texture_headroom()) ? allocate_texture_block(type, false) : SIZE_MAX;
++    if (i == SIZE_MAX) {
++        if (sampled) {
++            for (size_t j = 0; j < g_blocs_vram.size(); ++j) {
++                if (!g_blocs_vram[j].visible_reserve || g_blocs_vram[j].tail_only != tail_only || !essayer(j)) continue;
++                static unsigned reserves_used = 0;
++                if (++reserves_used <= 4 || reserves_used % 128 == 0)
++                    HLOG("vk", "Admitted full-size visible material from reserve, %llu KiB, total %u",
++                         (unsigned long long)(taille >> 10), reserves_used);
++                return true;
++            }
++        }
++        return false;
++    }
+     if (g_blocs_vram_n++ == 0) HLOG("vk", "texture video memory: blocks of %llu MB (images up to %llu MB)",
+                                     (unsigned long long)(VRAM_BLOC >> 20), (unsigned long long)(VRAM_BLOC_IMAGE_MAX >> 20));
+     return essayer(i);
+@@ -2667,9 +2885,9 @@
+         auto prec = std::prev(it);
+         if (prec->first + prec->second == it->first) prec->second += it->second, b.trous.erase(it);
+     }
+-    if (b.utilise == 0) {   // bloc vide : rendu s'il en reste un autre vide du même type
++    if (b.utilise == 0 && !b.visible_reserve) {   // bloc vide : rendu s'il en reste un autre vide du même type
+         for (size_t i = 0; i < g_blocs_vram.size(); i++)
+-            if ((int32_t)i != bloc && g_blocs_vram[i].mem && g_blocs_vram[i].type == b.type && g_blocs_vram[i].utilise == 0) {
++            if ((int32_t)i != bloc && g_blocs_vram[i].mem && !g_blocs_vram[i].visible_reserve && g_blocs_vram[i].type == b.type && g_blocs_vram[i].utilise == 0) {
+                 vkFreeMemory(g.dev, b.mem, nullptr);
+                 b = BlocVram{};
+                 return;
+@@ -2685,7 +2903,7 @@
+     if (garder) return;
+     unsigned n = 0;
+     for (BlocVram& b : g_blocs_vram)
+-        if (b.mem && b.utilise == 0) {
++        if (b.mem && !b.visible_reserve && b.utilise == 0) {
+             vkFreeMemory(g.dev, b.mem, nullptr);
+             b = BlocVram{};
+             n++;
+@@ -2698,25 +2916,24 @@
+     }
+ }
+ 
+-void begin_frame() {
+-    if (g.recording) return;
+-    free_done_staging();
+-    g.slot = (g.slot + 1) % Vk::NSLOT;
+-    Vk::Slot& s = g.slots[g.slot];
+-    if (s.serial) wait_serial(s.serial, "reuse of a slot");
++void destroy_image(Image& im) {
++    for (auto& [k, v] : im.views)
++        if (v && v != im.view) vkDestroyImageView(g.dev, v, nullptr);
++    for (auto& [k, v] : im.sviews)
++        if (v) vkDestroyImageView(g.dev, v, nullptr);
++    if (im.view) vkDestroyImageView(g.dev, im.view, nullptr);
++    if (im.img) vkDestroyImage(g.dev, im.img, nullptr);
++    if (im.bloc >= 0) vram_rendre(im.bloc, im.moff, im.mtaille);
++    else if (im.mem) vkFreeMemory(g.dev, im.mem, nullptr);
++}
++
++void collect_retired_resources() {
+     if (!g.dead_images.empty()) {   // images des pools libérés (pools_released) que le GPU n'utilise plus
+         const uint64_t done = gpu_done_serial();
+         for (size_t i = 0; i < g.dead_images.size();) {
+             if (g.dead_images[i].first > done) { i++; continue; }
+             Image& im = g.dead_images[i].second;
+-            for (auto& [k, v] : im.views)
+-                if (v && v != im.view) vkDestroyImageView(g.dev, v, nullptr);
+-            for (auto& [k, v] : im.sviews)
+-                if (v) vkDestroyImageView(g.dev, v, nullptr);
+-            if (im.view) vkDestroyImageView(g.dev, im.view, nullptr);
+-            if (im.img) vkDestroyImage(g.dev, im.img, nullptr);
+-            if (im.bloc >= 0) vram_rendre(im.bloc, im.moff, im.mtaille);
+-            else if (im.mem) vkFreeMemory(g.dev, im.mem, nullptr);
++            destroy_image(im);
+             g.dead_images.erase(g.dead_images.begin() + i);
+         }
+     }
+@@ -2733,6 +2950,15 @@
+             }
+         }
+     }
++}
++
++void begin_frame() {
++    if (g.recording) return;
++    free_done_staging();
++    g.slot = (g.slot + 1) % Vk::NSLOT;
++    Vk::Slot& s = g.slots[g.slot];
++    if (s.serial) wait_serial(s.serial, "reuse of a slot");
++    collect_retired_resources();
+     for (auto& x : s.staging) transit_rendre(x);
+     s.staging.clear();
+     vkResetCommandPool(g.dev, s.pool, 0);
+@@ -2757,14 +2983,20 @@
+ 
+ // Pools de descripteurs des banques (jeux 0 / 1) : chaîne par emplacement, allongée à l'épuisement.
+ VkDescriptorPool new_bank_pool() {
+-    constexpr uint32_t SETS = 4096;
++    // This is a growable per-slot chain. Allocate smaller pages so a light
++    // submission on a memory-constrained console does not reserve 4096 sets.
++    constexpr uint32_t SETS = 512;
+     VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 31 * SETS}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SETS}};
+     VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+     pci.maxSets = SETS;
+     pci.poolSizeCount = 2;
+     pci.pPoolSizes = ps;
+     VkDescriptorPool p = VK_NULL_HANDLE;
+-    if (vkCreateDescriptorPool(g.dev, &pci, nullptr, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
++    const VkResult result = vkCreateDescriptorPool(g.dev, &pci, nullptr, &p);
++    if (result != VK_SUCCESS) {
++        note_texture_failure(result);
++        return VK_NULL_HANDLE;
++    }
+     return p;
+ }
+ bool alloc_bank_sets(uint32_t n, VkDescriptorSet* out) {   // n ≤ 2
+@@ -2785,7 +3017,10 @@
+         dai.pSetLayouts = lays;
+         VkResult r = vkAllocateDescriptorSets(g.dev, &dai, out);
+         if (r == VK_SUCCESS) return true;
+-        if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) return false;
++        if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) {
++            note_texture_failure(r);
++            return false;
++        }
+         s.dcur++;
+     }
+ }
+@@ -3302,20 +3537,21 @@
+         cv_fin.wait(lk, [&] { return restants.load() == 0; });
+     }
+ };
+-// Fils du désentrelacement et des empreintes (le fil appelant compris). Jusqu'au 2026-11-17 : la moitié des fils du
+-// processeur (4 sur un i7-9700) ; pendant les chargements les fils du jeu attendent surtout le disque, et le
+-// désentrelacement prenait encore 22 à 65 ms par changement de scène (run 20). Essai à tous les fils moins deux (6) au
+-// run 22 : aucun gain (52 → 52 ms pour 303 Mo), retour à la moitié, 8 au plus. RECOMP_DESWIZZLE_THREADS=n : n fils.
++// Worker threads inherit the calling thread's CPU affinity on the console.
+ unsigned nb_ouvriers() {
+-    static const unsigned n = [] {
+-        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+-        unsigned v = std::min(8u, std::max(1u, hw / 2));
+-        const int voulu = settings().deswizzle_threads;   // recomp.ini ou RECOMP_DESWIZZLE_THREADS ; 0 : auto
+-        if (voulu > 0) v = std::max(1u, std::min(16u, (unsigned)voulu));
+-        HLOG("vk", "texture deswizzle and hashing: %u threads%s", v, voulu > 0 ? " (deswizzle_threads)" : "");
+-        return v;
++    static const unsigned count = [] {
++        uint64_t mask = 0;
++        const bool known = scePthreadGetaffinity(pthread_self(), &mask) == 0 && mask;
++        const unsigned available = known ? unsigned(__builtin_popcountll(mask))
++                                         : std::max(1u, std::thread::hardware_concurrency());
++        const int requested = settings().deswizzle_threads;
++        const unsigned count = requested > 0 ? std::min({available, 16u, unsigned(requested)})
++                                              : std::clamp(available / 2, 1u, 8u);
++        HLOG("vk", "Texture deswizzle and hashing: %u workers including caller, %u logical CPUs (%s)",
++             count, available, known ? "thread affinity" : "system count");
++        return count;
+     }();
+-    return n;
++    return count;
+ }
+ 
+ Ouvriers& ouvriers() {
+@@ -3559,7 +3795,7 @@
+     // Windows vient de refuser de la mémoire au jeu (mem_pression), ou le PC en manque : toute la file d'un coup
+     static int pression_vue = 0;
+     const int pression = mem_pression();
+-    const bool tout = pression != pression_vue || g_memoire_niveau >= 2;
++    const bool tout = pression > pression_vue || g_memoire_niveau >= 2;
+     pression_vue = pression;
+     const uint64_t borne = rendus_attente_max();
+     if (budget_us) budget_us += g_rendus_octets * 4000 / RENDUS_ATTENTE_MAX;
+@@ -3824,6 +4060,8 @@
+ uint64_t g_up_image = 0, g_up_image_ns = 0;
+ 
+ // Copie le contenu d'une texture packagée (mémoire invitée, block-linear) dans son image Vulkan.
++bool pending_texture_uploads = false;
++
+ bool upload_packaged(Image& im) {
+     const auto t_debut = std::chrono::steady_clock::now();
+     auto t_pas = t_debut;
+@@ -3863,7 +4101,17 @@
+     im.chk_serial = g_flush_serial.load();   // avant la lecture : un vidage du jeu pendant l'envoi redemande un contrôle
+     pas(0);
+     Vk::Staging st;   // tampon de transit, de la réserve (transit_prendre) et déjà projeté
+-    if (!transit_prendre(doff * im.layers, &st)) return false;
++    if (!transit_prendre(doff * im.layers, &st)) {
++        texture_pressure.request();
++        im.retry_upload.defer(g.cur_frame);
++        pending_texture_uploads = true;
++        static uint64_t deferred = 0;
++        ++deferred;
++        if (deferred <= 8 || deferred % 64 == 0)
++            HLOG("vk", "Deferred packaged texture upload %llu (%ux%u)",
++                 (unsigned long long)deferred, im.w, im.h);
++        return false;
++    }
+     uint8_t* p = st.p;
+     pas(1);
+     std::vector<VkBufferImageCopy> regions;
+@@ -3927,6 +4175,17 @@
+     }
+     }
+     pas(2);
++    if (im.layers == 1 && ((im.h == 144 && (im.w == 144 || im.w == 176)) || (im.h == 152 && im.w == 152)) &&
++        im.levels >= 1 && im.levels <= 8 && (im.fmt == VK_FORMAT_BC7_UNORM_BLOCK || im.fmt == VK_FORMAT_BC7_SRGB_BLOCK)) {
++        const uint64_t top = hash_bloc(p, uint64_t(lv[0].wbytes) * lv[0].rows);
++        for (const auto& prompt : sar_prompt_images) {
++            if (prompt.hash == top && prompt.width == im.w && prompt.height == im.h && doff <= prompt.bytes) {
++                std::memcpy(p, prompt.pixels, (size_t)doff);
++                HLOG("input", "Using DualSense %s prompt", prompt.label);
++                break;
++            }
++        }
++    }
+     vkCmdCopyBufferToImage(g.cb, st.b, im.img, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)regions.size(), regions.data());
+     barrier_all();
+     g.staging.push_back(st);
+@@ -3944,13 +4203,50 @@
+     if (g.cur_frame != g_up_image) g_up_image = g.cur_frame, g_up_image_ns = 0;
+     g_up_image_ns += tot;
+     if (g_up_image_ns > g_up_pire) g_up_pire = g_up_image_ns;
++    im.retry_upload.uploaded();
+     g_up_n++;
+     g_up_bytes += src_total;
+     return true;
+ }
+ 
+-void image_to_general(Image& im) {
+-    if (im.initialized) return;
++void retry_packaged_uploads() {
++    if (!pending_texture_uploads) return;
++    pending_texture_uploads = false;
++    unsigned attempted = 0;
++    for (auto& entry : g.images) {
++        Image& im = entry.second;
++        if (!im.retry_upload.after) continue;
++        if (!im.initialized || !im.packaged || im.gpu_copy_destination) {
++            im.retry_upload.cancel();
++            continue;
++        }
++        if (!im.retry_upload.due(g.cur_frame) || attempted >= 2) {
++            pending_texture_uploads = true;
++            continue;
++        }
++        // Previous draws may have sampled this image. It is already in
++        // GENERAL layout. Order those reads before the transfer write.
++        if (attempted++ == 0) barrier_all();
++        im.retry_upload.cancel();
++        if (upload_packaged(im)) {
++            // Replace any fallback descriptors on the next binding of this image.
++            lie_raz();
++            ++g_lie_evt;
++            static uint64_t recovered = 0;
++            ++recovered;
++            if (recovered <= 8 || recovered % 64 == 0)
++                HLOG("vk", "Recovered packaged texture upload %llu (%ux%u)",
++                     (unsigned long long)recovered, im.w, im.h);
++        }
++    }
++}
++
++void image_to_general(Image& im, bool gpu_will_write = false) {
++    if (im.initialized) {
++        if (gpu_will_write) im.retry_upload.cancel();
++        return;
++    }
++    im.retry_upload = {};
+     end_render();   // transitions et effacements interdits dans une passe de rendu dynamique
+     VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+     ib.srcStageMask = ib.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+@@ -3969,6 +4265,7 @@
+     if (im.packaged && im.addr && !no_upload && (im.target == 1 || im.target == 4 || im.target == 8 || im.target == 9) &&
+         upload_packaged(im))
+         return;
++    if (gpu_will_write) im.retry_upload.cancel();
+     if (!is_depth(im.fmt) && !is_compressed(im.fmt)) {   // contenu initial neutre (cibles, textures non packagées)
+         VkClearColorValue c{{0.5f, 0.5f, 0.5f, 1.0f}};
+         VkImageSubresourceRange r{VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+@@ -3981,22 +4278,83 @@
+     }
+ }
+ 
+-Image* get_image(uint64_t texkey);
++Image* get_image(uint64_t texkey, bool sampled = false, const nvn::Tex* tail = nullptr);
+ // Mémoire vidéo utilisée et budget du pilote (VK_EXT_memory_budget), pour le journal périodique
+ // Mémoire vidéo dédiée utilisée et budget accordé par Windows (VK_EXT_memory_budget). Faux si le pilote ne le dit pas.
+-bool vram_usage(uint64_t* used, uint64_t* budget) {
++bool vram_usage(uint64_t* used, uint64_t* budget, uint64_t* shared_free) {
+     *used = *budget = 0;
++    if (shared_free) *shared_free = 0;
+     if (!g.mem_budget || !vkGetPhysicalDeviceMemoryProperties2) return false;
+     VkPhysicalDeviceMemoryBudgetPropertiesEXT bp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+     VkPhysicalDeviceMemoryProperties2 mp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+     mp.pNext = &bp;
+     vkGetPhysicalDeviceMemoryProperties2(g.pd, &mp);
+-    for (uint32_t h = 0; h < mp.memoryProperties.memoryHeapCount; h++)
+-        if (mp.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+-            *used += bp.heapUsage[h], *budget += bp.heapBudget[h];
++    for (uint32_t h = 0; h < mp.memoryProperties.memoryHeapCount; h++) {
++        if (shared_free && bp.heapBudget[h] > bp.heapUsage[h])
++            *shared_free += bp.heapBudget[h] - bp.heapUsage[h];
++        if (mp.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
++            *used += bp.heapUsage[h];
++            *budget += bp.heapBudget[h];
++        }
++    }
+     return *budget != 0;
+ }
+ 
++bool graphics_room(uint64_t bytes, uint64_t reserve) {
++    uint64_t used, budget;
++    if (!vram_usage(&used, &budget) || sar_gpu_room(used, budget, bytes, reserve)) return true;
++    texture_pressure.request();
++    return false;
++}
++
++// Packed BC textures have a complete source in the game's memory. The console
++// can discard their Vulkan copies between scenes and upload them again on use.
++// Compressed formats cannot be attachment or storage images in this renderer.
++void trim_resident_textures(bool urgent = false) {
++    uint64_t used = 0, budget = 0;
++    if (!vram_usage(&used, &budget)) return;
++    const uint64_t free_bytes = budget > used ? budget - used : 0;
++    const uint64_t headroom = texture_headroom() + (48ull << 20);
++    if (!urgent && free_bytes >= headroom) return;
++
++    const uint64_t goal = urgent ? 64ull << 20 : std::min<uint64_t>(headroom - free_bytes, 32ull << 20);
++    const uint64_t age = urgent ? 30 : 120;
++    // Idle read-only imports are cheaper to recover than visible materials.
++    // retire_import waits for their last GPU submission before releasing them.
++    if (free_bytes < pipeline_reserve) {
++        const uint64_t before = g.imported;
++        while (before - g.imported < goal && evict_import(age)) {}
++        // An imported range is an alias of memory the game still owns. Its
++        // logical size alone cannot satisfy a request for physical headroom.
++    }
++    std::vector<std::pair<uint64_t, uint64_t>> candidates;
++    for (const auto& [key, im] : g.images) {
++        if (im.initialized && im.packaged && im.addr && (im.src_bytes || im.retry_upload.after) && !im.rel_id &&
++            !im.gpu_copy_destination && is_compressed(im.fmt) &&
++            g.cur_frame - im.last_use >= (urgent && im.refs == 0 ? 4u : age))
++            candidates.emplace_back(im.last_use, key);
++    }
++    std::sort(candidates.begin(), candidates.end());
++    std::vector<uint64_t> expired;
++    uint64_t bytes = 0;
++    for (const auto& candidate : candidates) {
++        Image& im = g.images.at(candidate.second);
++        // A failed first upload holds an allocation with no GPU-authored data.
++        if (im.src_bytes && (!mem_valid(im.addr, im.src_bytes) || source_changed(im, im.addr))) continue;
++        expired.push_back(candidate.second);
++        bytes += im.bytes;
++        if (bytes >= goal) break;
++    }
++    if (expired.empty()) return;
++    // drop_images invalidates cached descriptor bindings and retires each image
++    // after the GPU finishes the submission that could still reference its view.
++    drop_images(expired);
++    static unsigned trims = 0;
++    if (++trims <= 5 || trims % 60 == 0)
++        HLOG("vk", "Retired %zu reloadable textures (%llu MiB), GPU headroom %llu MiB",
++             expired.size(), (unsigned long long)(bytes >> 20), (unsigned long long)(free_bytes >> 20));
++}
++
+ std::string vram_text() {
+     uint64_t used = 0, budget = 0;
+     if (!vram_usage(&used, &budget)) return "";
+@@ -4079,8 +4437,8 @@
+     }
+ }
+ 
+-Image* get_image(uint64_t texkey) {
+-    if (!texkey) return nullptr;
++Image* get_image(uint64_t texkey, bool sampled, const nvn::Tex* tail) {
++    if (!texkey || (sampled && deferred_samples.keys.count(texkey))) return nullptr;
+     auto it = g.images.find(texkey);
+     if (it != g.images.end()) {
+         it->second.last_use = g.cur_frame;
+@@ -4096,8 +4454,9 @@
+         g.alias.erase(al);   // image détruite entre-temps
+     }
+     nvn::Tex t;
+-    if (!nvn::g_tex.find_key(texkey, &t)) return nullptr;
+-    auto bai = t.addr ? g.by_addr.find(t.addr) : g.by_addr.end();
++    if (tail) t = *tail;
++    else if (!nvn::g_tex.find_key(texkey, &t)) return nullptr;
++    auto bai = !tail && t.addr ? g.by_addr.find(t.addr) : g.by_addr.end();
+     if (bai != g.by_addr.end()) {   // même mémoire qu'une image existante ?
+         static const bool alias_packaged = getenv("RECOMP_ALIAS_PACKAGED") != nullptr;
+         const VkFormat nf = nvn_format(t.b.format).vk;
+@@ -4200,8 +4559,9 @@
+     }
+     if (t.b.target == 8 || t.b.target == 9) ci.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+     ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+-    if (vkCreateImage(g.dev, &ci, nullptr, &im.img) != VK_SUCCESS) {
+-        HLOG("vk", "image creation %ux%u fmt %u failed", im.w, im.h, t.b.format);
++    if (VkResult rc = vkCreateImage(g.dev, &ci, nullptr, &im.img); rc != VK_SUCCESS) {
++        note_texture_failure(rc);
++        HLOG("vk", "image creation %ux%u fmt %u failed (%d)", im.w, im.h, t.b.format, (int)rc);
+         return nullptr;
+     }
+     VkMemoryRequirements mr;
+@@ -4209,11 +4569,26 @@
+     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+     ai.allocationSize = mr.size;
+     ai.memoryTypeIndex = mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++    if (ai.memoryTypeIndex == UINT32_MAX) {
++        vkDestroyImage(g.dev, im.img, nullptr);
++        return nullptr;
++    }
+     static const bool sans_blocs = getenv("RECOMP_NO_IMAGE_BLOCKS") != nullptr;
+     if (!sans_blocs && (im.packaged || is_compressed(fi.vk)) && !is_depth(fi.vk) && mr.size <= VRAM_BLOC_IMAGE_MAX &&
+-        ai.memoryTypeIndex != UINT32_MAX && vram_prendre(ai.memoryTypeIndex, mr.size, mr.alignment, &im.mem, &im.bloc, &im.moff)) {
++        ai.memoryTypeIndex != UINT32_MAX && vram_prendre(ai.memoryTypeIndex, mr.size, mr.alignment, &im.mem, &im.bloc, &im.moff, sampled && im.packaged, tail != nullptr)) {
+         im.mtaille = mr.size;   // taillée dans un bloc partagé
++    } else if (im.packaged && is_compressed(fi.vk) && !graphics_room(mr.size, texture_headroom())) {
++        if (sampled) deferred_samples.defer(texkey, g.cur_frame);
++        static uint64_t refused = 0;
++        if (++refused <= 8 || (refused & (refused - 1)) == 0)
++            HLOG("vk", "Visible texture waiting for memory: %ux%u format %u, %llu KiB, total %llu%s",
++                 im.w, im.h, t.b.format, (unsigned long long)(mr.size >> 10),
++                 (unsigned long long)refused, vram_text().c_str());
++        vkDestroyImage(g.dev, im.img, nullptr);
++        return nullptr;
+     } else if (VkResult ar = vkAllocateMemory(g.dev, &ai, nullptr, &im.mem); ar != VK_SUCCESS) {
++        note_texture_failure(ar);
++        if (sampled) deferred_samples.defer(texkey, g.cur_frame);
+         // échec autrefois silencieux : la texture manquait (descripteur factice, icônes en carrés pleins)
+         static int nf = 0;
+         if (nf++ < 16)
+@@ -4222,7 +4597,12 @@
+         vkDestroyImage(g.dev, im.img, nullptr);
+         return nullptr;
+     }
+-    vkBindImageMemory(g.dev, im.img, im.mem, im.bloc >= 0 ? im.moff : 0);
++    const VkResult bound = vkBindImageMemory(g.dev, im.img, im.mem, im.bloc >= 0 ? im.moff : 0);
++    if (bound != VK_SUCCESS) {
++        note_texture_failure(bound);
++        destroy_image(im);
++        return nullptr;
++    }
+     im.bytes = mr.size;
+     im.refs = 1;   // l'objet texture qui la crée
+     im.last_use = g.cur_frame;
+@@ -4233,10 +4613,65 @@
+     vi.subresourceRange = {is_depth(fi.vk) ? (VkImageAspectFlags)VK_IMAGE_ASPECT_DEPTH_BIT : im.aspect, 0, 1, 0, im.layers};
+     if (fi.vk == VK_FORMAT_S8_UINT) vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+     if (!is3d && im.layers == 1) vi.viewType = ci.imageType == VK_IMAGE_TYPE_1D ? VK_IMAGE_VIEW_TYPE_1D : VK_IMAGE_VIEW_TYPE_2D;
+-    vkCreateImageView(g.dev, &vi, nullptr, &im.view);
++    VkImageView view = VK_NULL_HANDLE;
++    const VkResult viewed = vkCreateImageView(g.dev, &vi, nullptr, &view);
++    if (viewed != VK_SUCCESS) {
++        note_texture_failure(viewed);
++        destroy_image(im);
++        return nullptr;
++    }
++    im.view = view;
+     auto& r = g.images[texkey] = im;
+-    if (t.addr) g.by_addr[t.addr].push_back(texkey);
++    if (!tail && t.addr) {
++        g.by_addr[t.addr].push_back(texkey);
++        if (resident_material_tails && g.images.count(texkey | material_tail_key)) {
++            lie_raz();
++            ++g_lie_evt;
++        }
++    }
+     return &r;
++}
++
++// Copies, attachments and storage bindings continue to use the full game
++// resource. Only texture sampling may use these lower mips from the game's data.
++Image* sampled_image(uint64_t key) {
++    if (!key) return nullptr;
++    const uint64_t proxy = key | material_tail_key;
++    auto existing = g.images.find(proxy);
++    Image* tail = existing == g.images.end() ? nullptr : &existing->second;
++    if (tail && g.cur_frame < tail->retry_full_material && !g.images.count(key) && !g.alias.count(key)) {
++        tail->last_use = g.cur_frame;
++        return tail;
++    }
++    if (Image* full = get_image(key, true)) return full;
++    if (tail) {
++        tail->last_use = g.cur_frame;
++        tail->retry_full_material = g.cur_frame + 120;
++        return tail;
++    }
++    if (!deferred_samples.keys.count(key) || deferred_samples.keys.count(proxy)) return nullptr;
++    nvn::Tex t;
++    if (!nvn::g_tex.find_key(key, &t) || !t.addr || !t.b.packaged || t.b.target != 1 ||
++        t.b.d != 1 || t.b.samples > 1 || t.b.stride || t.b.levels < 2 ||
++        t.b.w <= 0 || t.b.h <= 0 || std::max(t.b.w, t.b.h) < 512) return nullptr;
++    const FmtInfo fmt = nvn_format(t.b.format);
++    if (!is_compressed(fmt.vk) || (fmt.bpp != 8 && fmt.bpp != 16)) return nullptr;
++    const auto mip = sar::material_mip_tail(t.b.w, t.b.h, t.b.levels, fmt.bpp, t.b.layout[0]);
++    if (!mip.first || std::max(mip.width, mip.height) > 512 || t.addr > UINT64_MAX - mip.offset) return nullptr;
++    t.addr += mip.offset;
++    t.b.w = mip.width;
++    t.b.h = mip.height;
++    t.b.levels = mip.levels;
++    tail = get_image(proxy, true, &t);
++    if (!tail) return nullptr;
++    tail->material_first_mip = mip.first;
++    tail->retry_full_material = g.cur_frame + 120;
++    ++resident_material_tails;
++    static unsigned created = 0;
++    if (++created <= 6 || (created & (created - 1)) == 0)
++        HLOG("vk", "Resident material mip %u: %ux%u format %u, %zu fallback images",
++             mip.first, mip.width, mip.height, t.b.format, resident_material_tails);
++    return tail;
+ }
+ 
+ // Vue de rendu d'un niveau de mipmap et d'une couche (vue NVN passée à SetRenderTargets). Niveau 0 et couche
+@@ -4269,6 +4704,19 @@
+ VkImageView sample_view(Image& im, uint32_t type, const nvn::ViewInfo* nv = nullptr) {
+     static const bool no_view = getenv("RECOMP_NO_TEX_VIEW") != nullptr;   // diagnostic : vues ignorées
+     if (no_view) nv = nullptr;
++    nvn::ViewInfo resident_view{};
++    if (im.material_first_mip && nv && (nv->flags & 4)) {
++        resident_view = *nv;
++        const uint32_t base = nv->base_level;
++        const uint32_t first = im.material_first_mip;
++        resident_view.base_level = base > first ? std::min(base - first, im.levels - 1) : 0;
++        if (nv->num_levels) {
++            const uint64_t end = uint64_t(base) + nv->num_levels;
++            const uint32_t visible_end = end > first ? std::min<uint64_t>(end - first, im.levels) : 0;
++            resident_view.num_levels = visible_end > resident_view.base_level ? visible_end - resident_view.base_level : 1;
++        }
++        nv = &resident_view;
++    }
+     uint64_t vkey = type;
+     if (nv && (nv->flags & (4 | 8 | 16 | 32))) {
+         uint64_t h = 1469598103934665603ull;
+@@ -4389,7 +4837,7 @@
+     bind_samp_id((handle >> 20) & 0xfff, samppool);
+ }
+ Image* bind_tex_id(uint32_t tid, uint64_t texpool, const std::vector<std::string>& types, uint64_t handle) {
+-    nvn::TexDesc td;
++    nvn::TexDesc td{};
+     bool have_t = false;
+     {
+         std::lock_guard<std::mutex> lk(nvn::g_desc_lk);
+@@ -4405,9 +4853,9 @@
+             HLOG("vk", "texture id %u ≥ %u (handle %llx, %s from the pool)", tid, TEX_MAX, (unsigned long long)handle,
+                  have_t ? "present" : "missing");
+     }
+-    if (have_t && tid < TEX_MAX) {
+-        Image* im = get_image(td.tex);
+-        dbg_tex("tex", (int)tid, td.tex);
++    if (tid < TEX_MAX) {
++        Image* im = have_t ? sampled_image(td.tex) : nullptr;
++        if (have_t) dbg_tex("tex", (int)tid, td.tex);
+         if (g.dbg) {
+             HLOG("vkdbg", "    view flags %u format %u target %u levels %u+%u layers %u+%u swizzle %u %u %u %u; image levels %u "
+                           "layers %u target %u swizzle %u %u %u %u%s",
+@@ -4420,32 +4868,35 @@
+         if (im) {
+             flush_recheck(*im);   // données réécrites par le jeu depuis l'envoi : renvoyées
+             image_to_general(*im);
+-            static const char* names[] = {"1d", "2d", "3d", "cube", "1darray", "2darray", "cubearray"};
+-            for (auto& ty : types)
+-                for (uint32_t k = 0; k < 7; k++)
+-                    if (ty == names[k]) {
+-                        static const bool no3d = getenv("RECOMP_NO_3D_TEX") != nullptr;   // diagnostic
+-                        if (no3d && k == 2) continue;
+-                        VkImageView v = sample_view(*im, k, &td.view);
+-                        if (!v) continue;
+-                        uint64_t key = (uint64_t)v;
+-                        auto& w = g.tex_written[tid * 8 + k];
+-                        if (w == key) continue;
+-                        {   // RECOMP_TEX_SLOT_WATCH=id : réécritures d'un emplacement du jeu de textures
+-                            static const long ws_id = getenv("RECOMP_TEX_SLOT_WATCH") ? atol(getenv("RECOMP_TEX_SLOT_WATCH")) : -1;
+-                            static int nws = 0;
+-                            if ((long)tid == ws_id && nws++ < 40)
+-                                HLOG("watch", "slot %u type %s: image %ux%u×%u fmt %u target %u levels %u (object %llx, pool %llx, image %s, view %llx → %llx); NVN view flags %u swizzle %u %u %u %u, texture swizzle %u %u %u %u",
+-                                     tid, names[k], im->w, im->h, im->layers, im->nvnfmt, im->target, im->levels,
+-                                     (unsigned long long)td.tex, (unsigned long long)texpool, im->initialized ? "initialized" : "new",
+-                                     (unsigned long long)w, (unsigned long long)key, td.view.flags, td.view.swizzle[0],
+-                                     td.view.swizzle[1], td.view.swizzle[2], td.view.swizzle[3], im->swz[0], im->swz[1], im->swz[2],
+-                                     im->swz[3]);
+-                        }
+-                        w = key;
+-                        tex_write(k, tid, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, {VK_NULL_HANDLE, v, VK_IMAGE_LAYOUT_GENERAL});
++        }
++        static const char* names[] = {"1d", "2d", "3d", "cube", "1darray", "2darray", "cubearray"};
++        for (auto& ty : types)
++            for (uint32_t k = 0; k < 7; k++)
++                if (ty == names[k]) {
++                    static const bool no3d = getenv("RECOMP_NO_3D_TEX") != nullptr;   // diagnostic
++                    if (no3d && k == 2) continue;
++                    VkImageView v = VK_NULL_HANDLE;
++                    if (im && im->retry_upload.can_sample(is_compressed(im->fmt), im->gpu_copy_destination))
++                        v = sample_view(*im, k, &td.view);
++                    if (!v) v = g.fallback_sampled[k];
++                    if (!v) continue;
++                    uint64_t key = (uint64_t)v;
++                    auto& w = g.tex_written[tid * 8 + k];
++                    if (w == key) continue;
++                    {   // RECOMP_TEX_SLOT_WATCH=id : réécritures d'un emplacement du jeu de textures
++                        static const long ws_id = getenv("RECOMP_TEX_SLOT_WATCH") ? atol(getenv("RECOMP_TEX_SLOT_WATCH")) : -1;
++                        static int nws = 0;
++                        if (im && (long)tid == ws_id && nws++ < 40)
++                            HLOG("watch", "slot %u type %s: image %ux%u×%u fmt %u target %u levels %u (object %llx, pool %llx, image %s, view %llx → %llx); NVN view flags %u swizzle %u %u %u %u, texture swizzle %u %u %u %u",
++                                 tid, names[k], im->w, im->h, im->layers, im->nvnfmt, im->target, im->levels,
++                                 (unsigned long long)td.tex, (unsigned long long)texpool, im->initialized ? "initialized" : "new",
++                                 (unsigned long long)w, (unsigned long long)key, td.view.flags, td.view.swizzle[0],
++                                 td.view.swizzle[1], td.view.swizzle[2], td.view.swizzle[3], im->swz[0], im->swz[1], im->swz[2],
++                                 im->swz[3]);
+                     }
+-        }
++                    w = key;
++                    tex_write(k, tid, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, {VK_NULL_HANDLE, v, VK_IMAGE_LAYOUT_GENERAL});
++                }
+         return im;
+     }
+     return nullptr;
+@@ -4557,6 +5008,7 @@
+             if (mask >> k & 1) {
+                 const LieTex& e = g_lie_tex[tid * 8 + k];
+                 ok = e.tampon == l.tampon && e.pool == l.texpool && e.gen == l.texgen && (!e.im || e.im->initialized);
++                if (ok && e.im) e.im->last_use = g.cur_frame;
+             }
+         if (ok) {
+             g_lie_evites++;
+@@ -4585,13 +5037,10 @@
+ }
+ 
+ // ================================================================ shaders
+-std::string exe_dir() {   // dossier de l'exécutable, avec la barre finale
+-    char exe[MAX_PATH];
+-    GetModuleFileNameA(nullptr, exe, MAX_PATH);
+-    std::string d = exe;
+-    return d.substr(0, d.find_last_of("\\/") + 1);
+-}
+-std::string cache_dir() { return exe_dir() + "shader_cache" PSEP; }
++std::string exe_dir() {
++    return std::string(host_data_root()) + "/";
++}
++std::string cache_dir() { return std::string(host_build_root()) + "/shader-cache" PSEP; }
+ 
+ // modèle d'exécution du premier OpEntryPoint (0 sommets, 4 fragments, 5 calcul), -1 si illisible
+ int spirv_model(const std::vector<char>& code) {
+@@ -4670,20 +5119,26 @@
+ ShaderMod* get_shader(const std::string& hash) {
+     auto it = g.shaders.find(hash);
+     if (it != g.shaders.end()) return it->second.ok ? &it->second : nullptr;
+-    ShaderMod& sm = g.shaders[hash];
+-    sm.hash = hash;
+     if (shader_exclu(hash)) {   // fait planter le compilateur de ce pilote (shaders_exclus.txt) : dessins ignorés
++        g.shaders[hash].hash = hash;
+         HLOG("vk", "shader %s excluded for this driver: its draws are skipped", hash.c_str());
+         return nullptr;
+     }
+     std::string base = cache_dir() + hash;
+     std::ifstream f(base + ".spv", std::ios::binary);
+     std::ifstream mf(base + ".meta");
++    if ((!f || !mf) && nvn::compile_registered_shader(hash)) {
++        f = std::ifstream(base + ".spv", std::ios::binary);
++        mf = std::ifstream(base + ".meta");
++    }
+     if (!f || !mf) {
+         if (g.missing.insert(hash).second && g.missing.size() <= 50)
+-            HLOG("vk", "shader %s missing from the cache (run shaders/shaderc.py)", hash.c_str());
++            HLOG("vk", "Game requested unavailable shader %s", hash.c_str());
+         return nullptr;
+     }
++    g.missing.erase(hash);
++    ShaderMod& sm = g.shaders[hash];
++    sm.hash = hash;
+     std::vector<char> code((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+     std::string line;
+     while (std::getline(mf, line)) {
+@@ -5022,6 +5477,28 @@
+     if (size) flush_note(addr, addr + size);
+ }
+ 
++extern "C" uint64_t sar_gpu_discard_idle_physical(uint64_t addr, uint64_t size) {
++    if (!size || addr > UINT64_MAX - size) return 0;
++    std::unique_lock<std::mutex> lk(g_vk_lk, std::try_to_lock);
++    if (!lk.owns_lock()) return 0;
++    if (g.ok) {
++        // Some guest unmaps cover only part of a still-registered graphics pool.
++        // The pool can retain CPU pointers and device addresses until finalization.
++        {
++            std::lock_guard<std::mutex> pool_lock(nvn::g_pool.m);
++            for (const auto& entry : nvn::g_pool.map) {
++                const auto& pool = entry.second;
++                if (pool.storage && pool.size && pool.storage < addr + size &&
++                    (addr <= pool.storage || addr - pool.storage < pool.size)) return 0;
++            }
++        }
++        flush_locked("guest released graphics backing");
++        pools_released_locked(addr, size);
++        collect_retired_resources();
++    }
++    return guest_discard_physical(addr, size);
++}
++
+ void pools_released(uint64_t addr, uint64_t size) {
+     std::lock_guard<std::mutex> lk(g_vk_lk);
+     if (g.ok) pools_released_locked(addr, size);
+@@ -5032,6 +5509,8 @@
+ void texture_released(uint64_t texkey) {
+     std::lock_guard<std::mutex> lk(g_vk_lk);
+     if (!g.ok) return;
++    const uint64_t proxy = texkey | material_tail_key;
++    if (resident_material_tails && g.images.count(proxy)) drop_images({proxy});
+     uint64_t ik = texkey;
+     auto al = g.alias.find(texkey);
+     if (al != g.alias.end()) {
+@@ -5068,59 +5547,7 @@
+ 
+ // ---- cache de pipelines sur disque (build/full/pipelines.cache)
+ std::string pcache_path() { return exe_dir() + "pipelines.cache"; }
+-void pcache_open() {
+-    std::vector<char> data;
+-    {
+-        std::ifstream f(pcache_path(), std::ios::binary);
+-        if (f) data.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+-    }
+-    VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+-    ci.initialDataSize = data.size();   // données d'un autre GPU ou pilote : ignorées par le pilote (en-tête vérifié)
+-    ci.pInitialData = data.empty() ? nullptr : data.data();
+-    if (vkCreatePipelineCache(g.dev, &ci, nullptr, &g.pcache) != VK_SUCCESS) {
+-        ci.initialDataSize = 0, ci.pInitialData = nullptr;
+-        if (vkCreatePipelineCache(g.dev, &ci, nullptr, &g.pcache) != VK_SUCCESS) g.pcache = VK_NULL_HANDLE;
+-    }
+-    HLOG("vk", "pipeline cache: %s (%.1f MB)", data.empty() ? "empty" : "loaded", data.size() / 1048576.0);
+-}
+-// écrit le cache (fichier temporaire, puis remplacement : jamais de cache à moitié écrit). Sans verrou : le cache de
+-// pipelines est synchronisé par le pilote.
+-std::mutex g_pc_file_lk;
+-bool pcache_write() {
+-    if (!g.pcache) return false;
+-    std::lock_guard<std::mutex> lk(g_pc_file_lk);
+-    size_t n = 0;
+-    if (vkGetPipelineCacheData(g.dev, g.pcache, &n, nullptr) != VK_SUCCESS || !n) return false;
+-    std::vector<char> d(n);
+-    if (vkGetPipelineCacheData(g.dev, g.pcache, &n, d.data()) != VK_SUCCESS) return false;
+-    const std::string p = pcache_path(), part = p + ".part";
+-    {
+-        std::ofstream o(part, std::ios::binary | std::ios::trunc);
+-        o.write(d.data(), (std::streamsize)n);
+-        if (!o) return false;
+-    }
+-    return MoveFileExA(part.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+-}
+-// En jeu : sauvegarde sur un autre thread si des pipelines ont été créés depuis la dernière. Jusqu'au 2026-11-11, une
+-// par minute : chaque sauvegarde relit les 157 Mo du cache (vkGetPipelineCacheData), les copie et les écrit sur le
+-// disque, soit ≈ 0,4 Go de mémoire pendant un instant et une écriture inutile en pleine partie. Le cache est de toute
+-// façon écrit à la fermeture du jeu (save_caches) et après une compilation au démarrage : en jeu, il n'est plus écrit
+-// que toutes les 10 minutes, et seulement s'il reste 8 Go validables libres. (Ce n'est pas la cause des pics de 2 Go
+-// observés le même jour : voir la section « Pics de mémoire en jeu » de recomp/README.md.)
+-std::atomic<bool> g_pc_saving{false};
+-void pcache_save_later() {
+-    using namespace std::chrono;
+-    if (!g.pc_dirty || steady_clock::now() - g.pc_saved < minutes(10)) return;
+-    if (memoire_validable_libre_go() < 8.0) return;   // retenté 600 images plus tard
+-    bool libre = false;
+-    if (!g_pc_saving.compare_exchange_strong(libre, true)) return;
+-    g.pc_dirty = 0;
+-    g.pc_saved = steady_clock::now();
+-    std::thread([] {
+-        pcache_write();
+-        g_pc_saving = false;
+-    }).detach();
+-}
++#include "sar_pipeline_cache.inc"
+ 
+ // ---- bibliothèques
+ // (par référence : GCC copiait la structure passée par valeur avec une écriture AVX alignée sur 32 octets, alors que
+@@ -5136,16 +5563,73 @@
+     Blocage& operator=(const Blocage&) = delete;
+ };
+ 
++// Keep driver compilation inside its measured working budget. A driver cache
++// hit can still supply an effect below that budget without running the compiler.
++struct PipelineAdmission {
++    VkPipelineCreateFlags previous = pipeline_cache_flags;
++    bool allowed = false;
++    PipelineAdmission() {
++        pipeline_cache_flags = 0;
++        uint64_t used = 0, budget = 0, shared_free = 0;
++        if (!vram_usage(&used, &budget, &shared_free) || sar_gpu_room(used, budget, 0, pipeline_reserve)) {
++            allowed = true;
++            return;
++        }
++        if (compiler_workspace) {
++            vkFreeMemory(g.dev, compiler_workspace, nullptr);
++            compiler_workspace = VK_NULL_HANDLE;
++            next_workspace_check = g.cur_frame + 120;
++            HLOG("vk", "Released reserved workspace for a game shader");
++            if (!vram_usage(&used, &budget, &shared_free) || sar_gpu_room(used, budget, 0, pipeline_reserve)) {
++                allowed = true;
++                return;
++            }
++        }
++        const uint64_t local_free = budget - std::min(used, budget);
++        const uint64_t direct_free = ps5_direct_headroom();
++        if (sar::shared_compiler_room(local_free, shared_free, direct_free)) {
++            static unsigned shared_admissions = 0;
++            if (++shared_admissions <= 4 || shared_admissions % 128 == 0)
++                HLOG("vk", "Shader compile using shared memory: local %llu MiB, shared %llu MiB, direct %llu MiB",
++                     (unsigned long long)(local_free >> 20), (unsigned long long)(shared_free >> 20),
++                     (unsigned long long)(direct_free >> 20));
++            allowed = true;
++            return;
++        }
++        texture_pressure.request();
++        if (g.cache_control && sar_gpu_room(used, budget, 0, 8ull << 20)) {
++            pipeline_cache_flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
++            allowed = true;
++        }
++    }
++    ~PipelineAdmission() { pipeline_cache_flags = previous; }
++};
++
++static void pipeline_result(VkResult result) {
++    if (result == VK_PIPELINE_COMPILE_REQUIRED) {
++        pipeline_memory_retry = true;
++        texture_pressure.request();
++        return;
++    }
++    if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
++        pipeline_memory_retry = true;
++        note_texture_failure(result);
++    }
++}
++
+ VkPipeline make_library(VkGraphicsPipelineCreateInfo& gp, VkGraphicsPipelineLibraryFlagsEXT part) {
+     Blocage bl;
+     VkGraphicsPipelineLibraryCreateInfoEXT li{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
+     li.flags = part;
+     li.pNext = gp.pNext;
+     gp.pNext = &li;
+-    gp.flags |= VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
++    gp.flags |= VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | pipeline_cache_flags;
+     gp.layout = g.layout;
+     VkPipeline p = VK_NULL_HANDLE;
+-    if (vkCreateGraphicsPipelines(g.dev, g.pcache, 1, &gp, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
++    if (VkResult result = vkCreateGraphicsPipelines(g.dev, g.pcache, 1, &gp, nullptr, &p); result != VK_SUCCESS) {
++            pipeline_result(result);
++            p = VK_NULL_HANDLE;
++        }
+     gp.pNext = li.pNext;
+     return p;
+ }
+@@ -5199,6 +5683,7 @@
+     ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+     ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+     ci.stage.module = m;
++    ci.flags |= pipeline_cache_flags;
+     ci.stage.pName = "main";
+     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+     rs.requiredSubgroupSize = 32;
+@@ -5206,7 +5691,10 @@
+     ci.layout = g.layout;
+     VkPipeline p = VK_NULL_HANDLE;
+     Blocage bl;
+-    if (vkCreateComputePipelines(g.dev, g.pcache, 1, &ci, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
++    if (VkResult result = vkCreateComputePipelines(g.dev, g.pcache, 1, &ci, nullptr, &p); result != VK_SUCCESS) {
++        pipeline_result(result);
++        p = VK_NULL_HANDLE;
++    }
+     return p;
+ }
+ uint64_t vs_library_key(VkShaderModule m, VkPolygonMode mode, bool neg_one) {
+@@ -5231,7 +5719,7 @@
+     if (it != g.lib_vs.end()) return it->second;
+     const auto t_creation = std::chrono::steady_clock::now();
+     VkPipeline p = create_vs_library(vs->mod, mode, neg_one);
+-    g.lib_vs[key] = p;
++    if (p || !pipeline_memory_retry) g.lib_vs[key] = p;
+     lent_au_premier_usage("vertex", vs->hash, t_creation);
+     if (g.libs_on_demand++ < 20 && !g.libs_sur_demande)
+         HLOG("vk", "vertex shader %s compiled in game (mode %d)", vs->hash.c_str(), (int)mode);
+@@ -5242,7 +5730,7 @@
+     if (it != g.lib_fs.end()) return it->second;
+     const auto t_creation = std::chrono::steady_clock::now();
+     VkPipeline p = create_fs_library(fs->mod);
+-    g.lib_fs[(uint64_t)fs->mod] = p;
++    if (p || !pipeline_memory_retry) g.lib_fs[(uint64_t)fs->mod] = p;
+     lent_au_premier_usage("fragment", fs->hash, t_creation);
+     if (g.libs_on_demand++ < 20 && !g.libs_sur_demande) HLOG("vk", "fragment shader %s compiled in game", fs->hash.c_str());
+     return p;
+@@ -5286,7 +5774,8 @@
+             gp.pVertexInputState = &vi;
+             gp.pInputAssemblyState = &ia;
+             gp.pDynamicState = &dy;
+-            libs[0] = g.lib_vi[h] = make_library(gp, VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT);
++            libs[0] = make_library(gp, VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT);
++            if (libs[0] || !pipeline_memory_retry) g.lib_vi[h] = libs[0];
+         }
+     }
+     lap(t_vi);
+@@ -5314,7 +5803,8 @@
+             gp.pColorBlendState = &cbs;
+             gp.pMultisampleState = &ms;
+             gp.pDynamicState = &dy;
+-            libs[3] = g.lib_fo[h] = make_library(gp, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT);
++            libs[3] = make_library(gp, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT);
++            if (libs[3] || !pipeline_memory_retry) g.lib_fo[h] = libs[3];
+         }
+     }
+     lap(t_fo);
+@@ -5328,6 +5818,7 @@
+     li.pLibraries = libs;
+     VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+     gp.pNext = &li;
++    gp.flags |= pipeline_cache_flags;
+     gp.layout = g.layout;
+     // RECOMP_PIPE_NO_OPT=1 (essai) : demande au pilote de ne pas optimiser le pipeline lié. Après une liaison rapide,
+     // un fil du pilote NVIDIA recompile le pipeline en arrière-plan (nvgpucomp64.dll) et prend ≈ 2 Go pendant quelques
+@@ -5337,10 +5828,14 @@
+     VkPipeline p = VK_NULL_HANDLE;
+     {
+         Blocage bl;
+-        if (vkCreateGraphicsPipelines(g.dev, g.pcache, 1, &gp, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
++        if (VkResult result = vkCreateGraphicsPipelines(g.dev, g.pcache, 1, &gp, nullptr, &p); result != VK_SUCCESS) {
++            pipeline_result(result);
++            p = VK_NULL_HANDLE;
++        }
+     }
+     lap(t_link);
+-    return g.linked[lk] = p;
++    if (p || !pipeline_memory_retry) g.linked[lk] = p;
++    return p;
+ }
+ 
+ // ---- shaders qui font planter le compilateur du pilote (issue GitHub n° 1) ----
+@@ -5478,8 +5973,7 @@
+     }
+     uint64_t exe_taille = 0, exe_date = 0;
+     {
+-        char exe[MAX_PATH];
+-        GetModuleFileNameA(nullptr, exe, MAX_PATH);
++        const char* exe = "/app0/eboot.bin";
+         WIN32_FILE_ATTRIBUTE_DATA ad;
+         if (GetFileAttributesExA(exe, GetFileExInfoStandard, &ad)) {
+             exe_taille = ((uint64_t)ad.nFileSizeHigh << 32) | ad.nFileSizeLow;
+@@ -5514,12 +6008,10 @@
+         g.failed = true;
+         return;
+     }
+-    HWND h = (HWND)gfx_window_handle();
+-    if (!h) return;
+-    g.ok = init(h);
++    g.ok = init(nullptr, true);
+     if (!g.ok) {
+         g.failed = true;
+-        HLOG("vk", "Vulkan initialization failed: GDI presentation");
++        HLOG("vk", "PS5 Vulkan initialization failed");
+         return;
+     }
+     pcache_open();
+@@ -5529,14 +6021,11 @@
+         Sleep((DWORD)atoi(e) * 1000);
+         HLOG("vk", "simulated stall over");
+     }
+-    // Shaders à la demande (recomp.ini, shaders_on_demand) : quand pipelines.cache contient déjà tout (précompilation du
+-    // launcher faite pour ce GPU, ce pilote, ces shaders et cet exécutable), les bibliothèques ne sont plus toutes
+-    // créées au démarrage mais au premier dessin, depuis le cache. Créées d'avance, elles prenaient ≈ 0,6 Go de
+-    // mémoire dans le pilote (0,75 Go à la première image) pour 150 à 250 shaders utilisés sur 2 388 en 5 minutes de
+-    // jeu, sans image perdue de plus à la demande (mesuré le 2026-11-11).
+-    if (settings().shaders_on_demand && pipelines_a_jour(pipelines_signature())) {
+-        HLOG("vk", "pipelines: shader libraries created at first use (pipelines.cache is complete for this GPU, driver "
+-                   "and game build)");
++    // A cold console can take longer than the game watchdog to compile the whole
++    // library. The draw and dispatch paths already build and cache each shader
++    // on first use, including when there is no driver cache on disk yet.
++    if (settings().shaders_on_demand) {
++        HLOG("vk", "Game startup: compiling shader libraries on first use");
+         g.libs_sur_demande = true;
+         return;
+     }
+@@ -5571,7 +6060,7 @@
+         printf(f, a...);
+         fflush(stdout);
+     };
+-    if (!init(nullptr)) {
++    if (!init(nullptr, false)) {
+         dire("@erreur Vulkan 1.3 unavailable\n");
+         return 1;
+     }
+@@ -5622,76 +6111,10 @@
+ DWORD precompile_enfant(const std::vector<std::pair<std::string, std::string>>& envs, bool relayer, const std::string& journal,
+                         std::string& pilote, uint64_t plafond, int* manque) {
+     *manque = 0;
+-    const std::string exe = plat_exe_path();
+-    int tube[2];
+-    if (pipe(tube)) {
+-        printf("@erreur recomp_main --precompile not started (pipe %d)\n", errno);
+-        fflush(stdout);
+-        return 1;
+-    }
+-    const pid_t pid = fork();
+-    if (pid == 0) {
+-        dup2(tube[1], 1);
+-        dup2(tube[1], 2);
+-        close(tube[0]);
+-        close(tube[1]);
+-        setenv("RECOMP_PRECOMPILE_ENFANT", "1", 1);
+-        for (auto& [k, v] : envs) setenv(k.c_str(), v.c_str(), 1);
+-        execl(exe.c_str(), exe.c_str(), "--log", journal.c_str(), "--precompile", (char*)nullptr);
+-        _exit(127);
+-    }
+-    close(tube[1]);
+-    if (pid < 0) {
+-        close(tube[0]);
+-        printf("@erreur recomp_main --precompile not started (%d)\n", errno);
+-        fflush(stdout);
+-        return 1;
+-    }
+-    std::atomic<bool> fini{false};
+-    std::atomic<int> arret{0};
+-    std::thread veille([&] {
+-        while (!fini.load()) {
+-            PROCESS_MEMORY_COUNTERS pmc{};
+-            pmc.cb = sizeof pmc;
+-            const bool lu = K32GetProcessMemoryInfo((HANDLE)(intptr_t)pid, &pmc, sizeof pmc) != 0;
+-            const double libre = memoire_validable_libre_go();
+-            if ((lu && pmc.PagefileUsage > plafond) || libre < 2.0) {
+-                arret = lu && pmc.PagefileUsage > plafond ? 1 : 2;
+-                HLOG("vk", "--precompile: compiler process stopped, %.1f GB committed, %.1f GB available memory on the PC",
+-                     pmc.PagefileUsage / 1073741824.0, libre);
+-                kill(pid, SIGKILL);
+-                return;
+-            }
+-            Sleep(100);
+-        }
+-    });
+-    std::string ligne;
+-    auto traiter = [&](const std::string& l) {
+-        if (l.rfind("@pilote ", 0) == 0) pilote = l.substr(1);
+-        else if (relayer) printf("%s\n", l.c_str()), fflush(stdout);
+-    };
+-    char buf[4096];
+-    for (ssize_t n; (n = read(tube[0], buf, sizeof buf)) != 0;) {
+-        if (n < 0) {
+-            if (errno == EINTR) continue;
+-            break;
+-        }
+-        for (ssize_t i = 0; i < n; i++) {
+-            if (buf[i] == '\n') traiter(ligne), ligne.clear();
+-            else if (buf[i] != '\r') ligne += buf[i];
+-        }
+-    }
+-    if (!ligne.empty()) traiter(ligne);
+-    close(tube[0]);
+-    int st = 0;
+-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+-    fini = true;
+-    veille.join();
+-    *manque = arret.load();
+-    // code de sortie, ou 0xC0000005-like pour un signal : « plantage » pour le superviseur (ni 0 ni 1)
+-    if (WIFEXITED(st)) return (DWORD)WEXITSTATUS(st);
+-    return 0xC0000000ul | (DWORD)WTERMSIG(st);
+-}
++    HLOG("vk", "The desktop precompiler requires a child process");
++    return 1;
++}
++
+ #else
+ DWORD precompile_enfant(const std::vector<std::pair<std::string, std::string>>& envs, bool relayer, const std::string& journal,
+                         std::string& pilote, uint64_t plafond, int* manque) {
+@@ -5952,13 +6375,58 @@
+     submit_locked(where);
+     wait_serial(g.submitted, where);
+ }
+-// Entre deux dessins : au-delà de 256 Mo de tampons de transit dans l'enregistrement en cours, il est soumis, le GPU
+-// attendu et les tampons rendus (voir free_done_staging). memory_saver = false : comme en 1.0.2, pas de borne.
+-// Borne relevée au niveau de mémoire 0 (2026-11-18) : les classes de tampons vont jusqu'à 256 Mo (arrondi à la
+-// puissance de 2), et à 256 Mo un chargement de 300 Mo soumettait et attendait le GPU au milieu de son image.
++// Tag retired resources with their last submission. Only the timeline's
++// completed value permits destruction, even when a new allocation is refused.
++void recover_texture_memory() {
++    if (!texture_pressure.take(g.cur_frame)) return;
++    uint64_t used_before = 0, budget_before = 0;
++    vram_usage(&used_before, &budget_before);
++    free_done_staging();
++    collect_retired_resources();
++    const auto idle_bytes = g_transit_reserve;
++    release_idle_staging();
++    const auto retired_before = g.images_freed;
++    const auto imports_before = g.imported;
++    evict_unreferenced(0);
++    trim_resident_textures(true);
++    // These imports point into already-backed application memory. Removing hot
++    // windows every frame costs GPU synchronization and frees no texture space.
++    while (evict_import(120)) {}
++    const auto images = g.images_freed - retired_before;
++    const auto imports = imports_before - g.imported;
++    // At a scene transition a submit alone can leave multiple generations
++    // of dead images charged until the next frame, which is too late for the compiler.
++    if (images || imports || g.staging_bytes || !g.dead_images.empty() || !g.dead_pools.empty()) {
++        flush_locked("scene memory recovery");
++        free_done_staging();
++        release_idle_staging();
++    }
++    collect_retired_resources();
++    vram_blocs_vides_rendre("texture allocation refused");
++    uint64_t used = 0, budget = 0;
++    const bool measured = vram_usage(&used, &budget) && budget_before;
++    const uint64_t before = budget_before > used_before ? budget_before - used_before : 0;
++    const uint64_t after = budget > used ? budget - used : 0;
++    texture_pressure.finished(measured ? after > before && after - before >= (1u << 20)
++                                       : images || idle_bytes);
++    static unsigned recoveries = 0;
++    if (++recoveries <= 8 || recoveries % 64 == 0)
++        HLOG("vk", "Texture memory recovery %u at frame %llu: %llu images retired, %llu MiB imports retired, "
++             "%llu MiB idle transfers freed, GPU %llu/%llu MiB, retry interval %u frames",
++             recoveries, (unsigned long long)g.cur_frame, (unsigned long long)images,
++             (unsigned long long)(imports >> 20), (unsigned long long)(idle_bytes >> 20),
++             (unsigned long long)(used >> 20), (unsigned long long)(budget >> 20), texture_pressure.interval);
++}
++
+ void borner_transit() {
+-    const uint64_t TRANSIT_MAX = g_memoire_niveau == 0 && transit_reserve_n0() > TRANSIT_RESERVE_MAX ? 768ull << 20 : 256ull << 20;
+-    if (g.staging_bytes <= TRANSIT_MAX || !settings().memory_saver) return;
++    // The PS5 shares GPU memory with the game. Submit large batches of texture
++    // copies before the next scene needs space for its own resident images.
++    if (!settings().memory_saver || !g.staging_bytes) return;
++    if (g.staging_bytes < (24ull << 20)) {
++        if (!g_arene.b || g_arene.pris < g_arene.taille * 3 / 4) return;
++        free_done_staging();
++        if (g_arene.pris < g_arene.taille * 3 / 4) return;
++    }
+     flush_locked("texture uploads");
+     free_done_staging();
+ }
+@@ -7138,6 +7606,7 @@
+ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
+     ensure_init();
+     if (!g.ok) return;
++    recover_texture_memory();
+     begin_frame();
+     const auto& s = *d.st;
+     // les effacements ne dépendent pas du programme lié (souvent un programme de calcul à ce moment :
+@@ -7190,11 +7659,11 @@
+     for (int i = 0; i < s.nrt; i++) {
+         rts[i] = get_image(s.rt[i]);
+         if (rts[i] && is_compressed(rts[i]->fmt)) rts[i] = nullptr;
+-        if (rts[i]) image_to_general(*rts[i]), rtf[i] = rts[i]->fmt;
++        if (rts[i]) image_to_general(*rts[i], true), rtf[i] = rts[i]->fmt;
+         nrt = i + 1;
+     }
+     Image* ds = get_image(s.depth);
+-    if (ds) image_to_general(*ds);
++    if (ds) image_to_general(*ds, true);
+     for (int i = 0; i < nrt; i++)
+         if (rts[i] && rts[i]->target == 2) {   // RECOMP_3D_LOG : volume 3D en cible de rendu, qui, quelle tranche
+             static const bool log3d = getenv("RECOMP_3D_LOG") != nullptr;
+@@ -7341,6 +7810,7 @@
+             uint64_t evt = 0;
+             bool propre = false;   // dernier passage : toutes les liaisons étaient retenues
+             uint64_t tex[64], sep[64], samp[64];
++            uint64_t touched_frame = UINT64_MAX;
+         };
+         static LieEtage dern[2];
+         static const bool sans_saut = getenv("RECOMP_NO_BIND_SKIP") != nullptr;
+@@ -7352,6 +7822,17 @@
+                 de.lg.texgen == lg.texgen && de.lg.samppool == lg.samppool && de.lg.sampgen == lg.sampgen &&
+                 de.lg.tampon == lg.tampon && lg.tampon == lie_tampon() && !memcmp(de.tex, s.tex[si], sizeof de.tex) &&
+                 !memcmp(de.sep, s.septex[si], sizeof de.sep) && !memcmp(de.samp, s.sepsamp[si], sizeof de.samp)) {
++                sar_touch_stage(g.cur_frame, de.touched_frame, de.tex, de.sep, 64, [&](uint64_t handle) {
++                    const uint32_t tid = handle & 0xfffff;
++                    if (tid >= TEX_MAX) return;
++                    const uint32_t mask = tex_mask(*sm);
++                    for (unsigned k = 0; k < 7; ++k) {
++                        if (!(mask & (1u << k))) continue;
++                        const auto& entry = g_lie_tex[tid * 8 + k];
++                        if (entry.tampon == lg.tampon && entry.pool == lg.texpool &&
++                            entry.gen == lg.texgen && entry.im) entry.im->last_use = g.cur_frame;
++                    }
++                });
+                 g_lie_etages++;
+                 continue;
+             }
+@@ -7480,6 +7961,17 @@
+     } else if (pit != g.pipelines.end()) {
+         pipe = pit->second;
+     } else {
++        if (!draw_retries.ready(kh, g.cur_frame)) {
++            skip("waiting for shader compiler memory", prog.label);
++            return;
++        }
++        PipelineAdmission admission;
++        if (!admission.allowed) {
++            draw_retries.defer(kh, g.cur_frame);
++            skip("waiting for shader compiler memory", prog.label);
++            return;
++        }
++        pipeline_memory_retry = false;
+         VkPipelineShaderStageCreateInfo stg[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
+                                                   {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
+         stg[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+@@ -7572,6 +8064,7 @@
+         VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+         gp.pNext = &pri;
+         gp.stageCount = fs ? 2 : 1;
++        gp.flags |= pipeline_cache_flags;
+         gp.pStages = stg;
+         gp.pVertexInputState = &vi;
+         gp.pInputAssemblyState = &ia;
+@@ -7588,15 +8081,23 @@
+         {
+             Blocage bl;
+             if (g.gpl && fs) pipe = gpl_pipeline(vs, fs, vi, ia.topology, rs.polygonMode, cbs, pri, ms.alphaToCoverageEnable);
+-            else if (vkCreateGraphicsPipelines(g.dev, g.pcache, 1, &gp, nullptr, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
++            else if (VkResult result = vkCreateGraphicsPipelines(g.dev, g.pcache, 1, &gp, nullptr, &pipe); result != VK_SUCCESS) {
++                pipeline_result(result);
++                pipe = VK_NULL_HANDLE;
++            }
+         }
+         static const bool pipe_timing = getenv("RECOMP_PIPE_TIMING") != nullptr;
+         if (pipe_timing)
+             HLOG("pipe", "frame %llu: pipeline %s ('%s') in %.2f ms", (unsigned long long)g.cur_frame + 1,
+                  g.gpl && fs ? "from libraries" : "full", prog.label.c_str(),
+                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pipe).count());
+-        if (!pipe) HLOG("vk", "pipeline creation failed (prog '%s')", prog.label.c_str());
+-        g.pipelines[kh] = pipe;
++        if (!pipe && pipeline_memory_retry) draw_retries.defer(kh, g.cur_frame);
++        else draw_retries.complete(kh);
++        if (!pipe && !pipeline_memory_retry) HLOG("vk", "pipeline creation failed (prog '%s')", prog.label.c_str());
++        if (pipe && (prog.label.find("vfx_laser_standard") != std::string::npos ||
++                     prog.label.find("main_fill_light") != std::string::npos))
++            HLOG("vk", "Gameplay effect pipeline ready: %s", prog.label.c_str());
++        if (pipe || !pipeline_memory_retry) g.pipelines[kh] = pipe;
+         g.pc_dirty++;
+     }
+     if (!pipe) {
+@@ -7864,6 +8365,9 @@
+     VkViewport vp;
+     float vx = (float)s.vp[0], vy = (float)s.vp[1], vw = (float)s.vp[2], vh = (float)s.vp[3];
+     if (vw <= 0 || vh <= 0) vw = (float)W, vh = (float)H, vx = vy = 0;
++    if (s.depth && s.nrt >= 2 && vx == 0 && vy == 0 && vw >= 320 && vh >= 180 &&
++        vw > vh && vw <= W && vh <= H && vw * vh > (float)scene_viewport.width * scene_viewport.height)
++        scene_viewport = {(uint32_t)vw, (uint32_t)vh};
+     // NVN suit glClipControl : en origine haut-gauche, Y normalisé +1 va à la ligne vy (haut), comme en
+     // D3D, alors que Vulkan y met -1 → hauteur négative. Établi sur la cinématique : avec une hauteur
+     // positive, la scène était rangée à l'envers en mémoire et chaque passe plein écran dont les UV
+@@ -7904,6 +8408,12 @@
+         memcpy(ye.dbias, s.poly_offset, sizeof ye.dbias);
+         ye.db_ok = true;
+     }
++    // Sample only the first few draws in occasional startup frames. This lets
++    // a retained fade or loading screen be distinguished from an active scene.
++    if (g.cur_frame < 10800 && (g.cur_frame + 1) % 600 == 0 && g.frame_draws < 12)
++        HLOG("scene", "frame %llu draw %llu '%s' vs=%s fs=%s count=%u instances=%u",
++             (unsigned long long)g.cur_frame + 1, (unsigned long long)g.frame_draws, prog.label.c_str(),
++             vs->hash.c_str(), fs ? fs->hash.c_str() : "-", d.count, d.instances);
+     // ---- dessin
+     std::string mk;
+     if (g.checkpoints) {
+@@ -7995,11 +8505,15 @@
+     uint32_t layers = (dim == 2 || dim == 4) ? im.layers : 1;
+     vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
+     VkImageView v = VK_NULL_HANDLE;
+-    vkCreateImageView(g.dev, &vi, nullptr, &v);
++    const VkResult result = vkCreateImageView(g.dev, &vi, nullptr, &v);
++    if (result != VK_SUCCESS) {
++        note_texture_failure(result);
++        return VK_NULL_HANDLE;
++    }
+     return im.sviews[dim] = v;
+ }
+ // Écrit le descripteur d'image de stockage de la poignée (id de texture dans les bits 0-19).
+-void bind_image(uint64_t handle, uint64_t texpool, int dim) {
++const char* bind_image(uint64_t handle, uint64_t texpool, int dim) {
+     uint32_t tid = handle & 0xfffff;
+     nvn::TexDesc td;
+     bool have = false;
+@@ -8010,10 +8524,11 @@
+             if (it != p.desc.end()) td = it->second, have = true;
+         });
+     }
+-    if (!have || tid >= TEX_MAX) return;
++    if (!have || !td.tex) return "compute storage descriptor missing";
++    if (tid >= TEX_MAX || dim < 0 || dim > 5) return "compute storage binding out of range";
+     Image* im = get_image(td.tex);
+     if (g.dbg) dbg_tex("img", (int)tid, td.tex);
+-    if (!im) return;
++    if (!im) return "compute storage resource unavailable";
+     if (im->target == 2) {   // RECOMP_3D_LOG : volume 3D écrit par un calcul
+         static const bool log3d = getenv("RECOMP_3D_LOG") != nullptr;
+         static int n3 = 0;
+@@ -8021,23 +8536,25 @@
+             HLOG("vk", "3D storage image %ux%u fmt %u (texture %u) bound, frame %llu, last program '%s'", im->w, im->h,
+                  im->nvnfmt, tid, (unsigned long long)g.cur_frame + 1, g.last_label.c_str());
+     }
+-    image_to_general(*im);
++    image_to_general(*im, true);
+     VkImageView v = storage_view(*im, dim);
+     if (!v) {
+         static int nw = 0;
+         if (nw++ < 8) HLOG("vk", "image %u (NVN fmt %u, target %u) not bindable as storage dim %d", tid, im->nvnfmt, im->target, dim);
+-        return;
++        return "compute storage view unavailable";
+     }
+     auto& w = g.img_written[tid * 8 + dim];
+-    if (w == (uint64_t)v) return;
++    if (w == (uint64_t)v) return nullptr;
+     w = (uint64_t)v;
+     tex_write(10 + dim, tid, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, {VK_NULL_HANDLE, v, VK_IMAGE_LAYOUT_GENERAL});
++    return nullptr;
+ }
+ 
+ void dispatch(const nvn::GfxState& s, uint32_t gx, uint32_t gy, uint32_t gz) {
+     std::lock_guard<std::mutex> lk(g_vk_lk);
+     ensure_init();
+     if (!g.ok) return;
++    recover_texture_memory();
+     begin_frame();
+     nvn::ProgramInfo prog;
+     if (!nvn::g_prog.find_key(s.program, &prog)) return;
+@@ -8101,7 +8618,12 @@
+         int slot = ih.bank == 0 ? img_slot(ih.off) : -1;
+         uint64_t h = slot >= 0 ? s.img[5][slot] : 0;
+         if (h) {
+-            bind_image(h, s.texpool, img_dim_code(ih.dim));
++            // A nonzero handle requests an actual writable image. An old slot
++            // may still name a previous target if this allocation failed.
++            if (const char* failure = bind_image(h, s.texpool, img_dim_code(ih.dim))) {
++                skip(failure, prog.label);
++                return;
++            }
+             bind_handle(h, s.texpool, s.samppool, cs->tex);   // TXQ sur la même poignée
+         }
+     }
+@@ -8118,10 +8640,24 @@
+         pipe = pit->second;
+     } else {   // précompilé d'habitude (warm_up) : shader absent du cache au démarrage
+         const auto t_creation = std::chrono::steady_clock::now();
++        const auto compute_key = (uint64_t)cs->mod;
++        if (!compute_retries.ready(compute_key, g.cur_frame)) {
++            skip("waiting for compute compiler memory", prog.label);
++            return;
++        }
++        PipelineAdmission admission;
++        if (!admission.allowed) {
++            compute_retries.defer(compute_key, g.cur_frame);
++            skip("waiting for compute compiler memory", prog.label);
++            return;
++        }
++        pipeline_memory_retry = false;
+         pipe = create_compute_pipeline(cs->mod);
+         lent_au_premier_usage("compute", cs->hash, t_creation);
+-        if (!pipe) HLOG("vk", "compute pipeline creation failed ('%s')", prog.label.c_str());
+-        g.cpipelines[(uint64_t)cs->mod] = pipe;
++        if (!pipe && pipeline_memory_retry) compute_retries.defer(compute_key, g.cur_frame);
++        else compute_retries.complete(compute_key);
++        if (!pipe && !pipeline_memory_retry) HLOG("vk", "compute pipeline creation failed ('%s')", prog.label.c_str());
++        if (pipe || !pipeline_memory_retry) g.cpipelines[(uint64_t)cs->mod] = pipe;
+         g.pc_dirty++;
+     }
+     if (!pipe) {
+@@ -8282,7 +8818,9 @@
+         wi.pValues = &want;
+         VkResult r = vkWaitSemaphores(g.dev, &wi, 50000000ull);   // 50 ms, puis nouvel essai
+         uint64_t done = gpu_done_serial();
+-        if ((r != VK_SUCCESS && r != VK_TIMEOUT) || g.lost) done = ~0ull;   // périphérique perdu : tout libérer
++        if (r == VK_ERROR_DEVICE_LOST || g.lost) done = ~0ull;
++        else if (r != VK_SUCCESS && r != VK_TIMEOUT && done < want)
++            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+         std::vector<std::function<void()>> run;
+         {
+             std::lock_guard<std::mutex> lk(g_cq_lk);
+@@ -8320,11 +8858,11 @@
+ // GPU et comparés au processeur (date le moment où un import ne voit plus la mémoire du jeu)
+ void pool_audit(uint64_t frame) {
+     constexpr uint64_t S = 256, STEP = 0x100000;
+-    PROCESS_MEMORY_COUNTERS_EX pmc{};
+-    pmc.cb = sizeof pmc;
+-    if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof pmc))
+-        HLOG("vk", "check frame %llu: working set %.0f MB, private memory %.0f MB, page faults %lu",
+-             (unsigned long long)frame, pmc.WorkingSetSize / 1048576.0, pmc.PrivateUsage / 1048576.0, pmc.PageFaultCount);
++    HLOG("vk", "check frame %llu: %s", (unsigned long long)frame, ram_text().c_str());
++    struct rusage usage{};
++    if (getrusage(RUSAGE_SELF, &usage) == 0)
++        HLOG("vk", "PS5 process peak RSS %ld KiB, page faults %ld minor and %ld major",
++             usage.ru_maxrss, usage.ru_minflt, usage.ru_majflt);
+     if (g.mem_budget && vkGetPhysicalDeviceMemoryProperties2) {
+         VkPhysicalDeviceMemoryBudgetPropertiesEXT bp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+         VkPhysicalDeviceMemoryProperties2 mp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+@@ -8438,7 +8976,8 @@
+         }
+         HLOG("vk", "  copy to %ux%u fmt %u (key %llx): %s", im->w, im->h, im->nvnfmt, (unsigned long long)texkey, hex.c_str());
+     }
+-    image_to_general(*im);   // contenu initial d'abord, la copie ne doit pas être écrasée ensuite
++    im->gpu_copy_destination = true;
++    image_to_general(*im, true);   // contenu initial d'abord, la copie ne doit pas être écrasée ensuite
+     end_render();
+     // Source figée au moment de la soumission (petites copies) : le GPU n'exécute la copie qu'au vidage
+     // suivant, et le jeu réécrit entre-temps son tampon de transfert. Les textures 1×1 par défaut lisaient
+@@ -8487,7 +9026,7 @@
+             HLOG("vk", "ClearTexture %ux%u×%u fmt %u level %u: %d,%d %ux%u color %g %g %g %g", im->w, im->h, im->layers,
+                  im->nvnfmt, sub.mipLevel, off.x, off.y, ext.width, ext.height, color[0], color[1], color[2], color[3]);
+     }
+-    image_to_general(*im);
++    image_to_general(*im, true);
+     end_render();
+     barrier_all();
+     VkImageSubresourceRange rr{sub.aspectMask, sub.mipLevel, 1, sub.baseArrayLayer, sub.layerCount};
+@@ -8578,6 +9117,7 @@
+         if (!is_depth(im->fmt)) return im->bpu;
+         return im->fmt == VK_FORMAT_D16_UNORM ? 2u : im->fmt == VK_FORMAT_S8_UINT ? 1u : 4u;
+     };
++    di->gpu_copy_destination = true;
+     if (same && sdepth != ddepth && !is_compressed(si->fmt) && !is_compressed(di->fmt) && texel(si) == texel(di)) {
+         {
+             static std::set<std::array<uint32_t, 4>> seen;
+@@ -8593,7 +9133,7 @@
+                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &b, &m))
+             return;
+         image_to_general(*si);
+-        image_to_general(*di);
++        image_to_general(*di, true);
+         end_render();
+         barrier_all();
+         ss.layerCount = ds.layerCount = layers;
+@@ -8617,7 +9157,7 @@
+     }
+     if (!copyable && !blittable) return;
+     image_to_general(*si);
+-    image_to_general(*di);
++    image_to_general(*di, true);
+     end_render();
+     barrier_all();
+     ss.layerCount = ds.layerCount = std::min(ss.layerCount, ds.layerCount);
+@@ -8893,8 +9433,9 @@
+     }
+ }
+ 
+-bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
+-    {
++#include "sar_boot_present.inc"
++static bool present_impl(uint64_t texkey, uint64_t frame, const int32_t* crop,bool boot_only) {
++    if (!boot_only) {
+         g_gpu_images++;
+         static std::once_flag une;
+         std::call_once(une, [] { std::thread(surveillance_blocages).detach(); });
+@@ -8909,26 +9450,55 @@
+             Sleep((DWORD)sec * 1000);
+         }
+     }
+-    stall_series(frame);
++    if (!boot_only) stall_series(frame);
+     static const bool perf = getenv("RECOMP_PERF") != nullptr;
+     auto t_in = std::chrono::steady_clock::now();
+-    std::lock_guard<std::mutex> lk(g_vk_lk);
++    std::unique_lock<std::mutex> lk(g_vk_lk,std::defer_lock);
++    if (boot_only) {
++        if (!lk.try_lock() || boot_guest_present || g.recording || !boot_active.load()) return false;
++    } else {
++        lk.lock();boot_guest_present=true;
++    }
+     double t_lock = ms_since(t_in);
+     ensure_init();
+     if (!g.ok) return false;
++    if (!boot_only) {
++        apply_requested_output();
++        if (deferred_samples.expire(g.cur_frame) || (resident_material_tails && g.cur_frame % 120 == 0)) {
++            // A placeholder from a refused allocation cannot be a permanent cache hit.
++            lie_raz();
++            ++g_lie_evt;
++        }
++        recover_texture_memory();
++    }
+     begin_frame();
+     end_render();
+-    Image* src = get_image(texkey);
+-    if (src) image_to_general(*src);
+-    dbg_tex("presented", 0, texkey);
++    if (!boot_only) retry_packaged_uploads();
++    Image* src = boot_only ? nullptr : get_image(texkey);
++    if (src) {
++        image_to_general(*src);
++        static VkExtent2D last_image{};
++        if (src->w != last_image.width || src->h != last_image.height) {
++            last_image = {src->w, src->h};
++            HLOG("vk", "Game present image %ux%u, TV %ux%u", src->w, src->h, g.scext.width, g.scext.height);
++        }
++        if (scene_viewport.width && frame % 120 == 0 &&
++            (reported_viewport.width != scene_viewport.width || reported_viewport.height != scene_viewport.height)) {
++            reported_viewport = scene_viewport;
++            HLOG("vk", "Game multi-target scene viewport %ux%u (requested %dp)",
++                 scene_viewport.width, scene_viewport.height, barrel_render_height());
++        }
++    }
++    if (!boot_only) scene_viewport = {};
++    if (!boot_only) dbg_tex("presented", 0, texkey);
+     uint32_t idx = 0;
+     auto t_acq = std::chrono::steady_clock::now();
+     // Swapchain périmée (fenêtre réduite, redimensionnée) : recréée dès que la fenêtre a une taille.
+     // Sans image d'écran, le travail de l'image est quand même soumis (et l'instantané pris).
+-    if (!g.sc_stale && g.sc && g.hwnd) {   // fenêtre redimensionnée (Alt+Entrée, bascule de mode) : nouvelle taille
+-        VkSurfaceCapabilitiesKHR caps;
+-        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.pd, g.surf, &caps) == VK_SUCCESS &&
+-            caps.currentExtent.width != UINT32_MAX &&
++    if (!g.sc_stale && g.sc && g.surf) {   // fenêtre redimensionnée (Alt+Entrée, bascule de mode) : nouvelle taille
++        VkSurfaceCapabilitiesKHR caps{};
++        const bool queried = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.pd, g.surf, &caps) == VK_SUCCESS;
++        if (queried && caps.currentExtent.width != UINT32_MAX &&
+             (caps.currentExtent.width != g.scext.width || caps.currentExtent.height != g.scext.height))
+             g.sc_stale = true;
+ #ifndef _WIN32
+@@ -8936,19 +9506,18 @@
+         // Taille de la fenêtre en pixels comparée à celle de la swapchain : sans cela, une fenêtre redimensionnée par
+         // le bureau (cadre libdecor de GNOME, F11, à la main) gardait une swapchain d'une autre taille, et le pilote
+         // NVIDIA n'en montrait rien (fond gris du cadre).
+-        else if (caps.currentExtent.width == UINT32_MAX) {
++        else if (queried && caps.currentExtent.width == UINT32_MAX) {
+             int pw = 0, ph = 0;
+             gfx_window_pixels(&pw, &ph);
+             if (pw > 0 && ph > 0 && ((uint32_t)pw != g.scext.width || (uint32_t)ph != g.scext.height)) g.sc_stale = true;
+         }
+ #endif
+     }
+-    if (g.sc_stale && g.hwnd) {
++    if (g.sc_stale && g.surf) {
+         VkSurfaceCapabilitiesKHR caps;
+         if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.pd, g.surf, &caps) == VK_SUCCESS && caps.currentExtent.width &&
+             caps.currentExtent.height) {
+             vkDeviceWaitIdle(g.dev);
+-            menu::vk::images_fenetre(VK_FORMAT_UNDEFINED, {});   // vues des images de l'ancienne swapchain (menu en jeu)
+             for (VkSemaphore sm : g.sem_img) vkDestroySemaphore(g.dev, sm, nullptr);   // recréés avec les images
+             g.sem_img.clear();
+             VkSwapchainKHR old = g.sc;
+@@ -8982,7 +9551,8 @@
+     di.imageMemoryBarrierCount = 1;
+     di.pImageMemoryBarriers = &ib;
+     if (have) vkCmdPipelineBarrier2(g.cb, &di);
+-    if (!have) {
++    const bool showing_boot=have && boot_draw(dst,src,frame);
++    if (!have || showing_boot) {
+     } else if (src) {
+         VkImageBlit bl{};
+         bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+@@ -9031,7 +9601,6 @@
+     }
+     // Menu en jeu (menu.h, F1), compteur d'images : par-dessus l'image du jeu, à la taille de la fenêtre. L'image
+     // d'écran est en TRANSFER_DST_OPTIMAL avant et après ; rien n'est enregistré quand rien ne se montre.
+-    if (have) menu::vk::presenter(g.cb, idx, g.scext.width, g.scext.height);
+     ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+     ib.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+     ib.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+@@ -9039,7 +9608,7 @@
+     if (have) vkCmdPipelineBarrier2(g.cb, &di);
+     static const long audit_every = getenv("RECOMP_POOL_AUDIT") ? atol(getenv("RECOMP_POOL_AUDIT")) : 0;
+     if (audit_every > 0 && frame % (uint64_t)audit_every == 0) pool_audit(frame);
+-    ft_end(true, frame);
++    ft_end(!boot_only, frame);
+     vkEndCommandBuffer(g.cb);
+     g.recording = false;
+     // fin de copie vers l'image d'écran : un sémaphore par image (réutilisé quand l'image revient)
+@@ -9054,7 +9623,7 @@
+         done_sem = g.sem_img[idx];
+     }
+     auto t_sub = std::chrono::steady_clock::now();
+-    g.cur_frame = frame;
++    if (!boot_only) g.cur_frame = frame;
+     const uint64_t serial = submit_cb("presentation", have ? sl.sem_acq : VK_NULL_HANDLE, done_sem);
+     double d_sub = ms_since(t_sub);
+     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+@@ -9072,7 +9641,7 @@
+         static double s1 = 0, s2 = 0, pire = 0;
+         static int n = 0, hors1 = 0, hors2 = 0, demi = 0;
+         if (avant.time_since_epoch().count()) {
+-            const double per = 1000.0 / settings().refresh_rate;
++            const double per = 1000.0 / barrel_active_fps();
+             const double e = std::chrono::duration<double, std::milli>(t_pr - avant).count() - per;
+             s1 += e, s2 += e * e, n++;
+             pire = std::max(pire, fabs(e));
+@@ -9089,8 +9658,15 @@
+     if (have) {
+         Phase ph("vkQueuePresentKHR (handing the frame to the display)");
+         VkResult pr = vkQueuePresentKHR(g.q, &pi);
++        if (pr != VK_SUCCESS && pr != VK_SUBOPTIMAL_KHR && pr != VK_ERROR_OUT_OF_DATE_KHR)
++            HLOG("vk", "vkQueuePresentKHR returned %d", (int)pr);
++        if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) {
++            boot_hide_splash();
++            if (src && texkey && !showing_boot) sar_gpu_texture_presented(frame);
++        }
+         if (pr == VK_SUBOPTIMAL_KHR || pr == VK_ERROR_OUT_OF_DATE_KHR) g.sc_stale = true;
+     }
++    if (boot_only) return have;
+     double d_pr = ms_since(t_pr);
+     auto t_f = std::chrono::steady_clock::now();
+     // soumissions asynchrones : pas d'attente, sauf pour relire l'état du GPU (profileur, tampon de débogage)
+@@ -9225,54 +9801,49 @@
+         }
+     }
+     // RECOMP_RECORD_DIR : extraits vidéo des cinématiques pour le launcher (record.cpp)
+-    if (src && rec::wanted(frame)) {
++    if (src && false) {
+         uint32_t w2, h2;
+         if (readback_half(*src, crop, w2, h2)) rec::frame(g_snap.ptr, w2, h2, frame);
+     }
+-    // Images sans objet : gardées pour être reprises sans nouvel envoi (mesuré le 2026-11-11 sur la cinématique
+-    // d'ouverture : 1,3 Go de textures reprises en 100 s avec un plafond de 1,5 Go ; à 256 Mo, 14 % d'envois en plus
+-    // mais 1 Go de mémoire vidéo et de mémoire engagée en moins). Le plafond suit donc la mémoire du PC, relue une
+-    // fois par seconde : 1,5 Go tant qu'il y a de la marge ; 256 Mo sous 5 Go validables libres ou quand la mémoire
+-    // vidéo dépasse 85 % de son budget ; rien sous 3 Go, et les fenêtres d'import inutilisées depuis 2 s sont rendues.
+-    // memory_saver = false : plafond fixe, comme en 1.0.2.
+-    if (frame % 60 == 0) {
+-        int niveau = 0;
+-        bool vram_pleine = false;
+-        if (settings().memory_saver) {
+-            const double libre = memoire_validable_libre_go();
+-            uint64_t used = 0, budget = 0;
+-            const bool video_pleine = vram_usage(&used, &budget) && used > budget / 100 * 85;
+-            vram_pleine = video_pleine;
+-            niveau = libre < 3.0 ? 2 : libre < 5.0 || video_pleine ? 1 : 0;
+-            // rendus des textures en attente et réserve de tampons : réduits sous 5 Go, vidés sous 3 Go
+-            memoire_niveau_suivre(libre);
+-            static int niveau_vu = 0;
+-            if (niveau != niveau_vu) {
+-                HLOG("vk", "orphaned-image cache: %s (%.1f GB available commit, video memory %.0f / %.0f MB)",
+-                     niveau == 2 ? "emptied, unused import windows released" : niveau == 1 ? "capped at 256 MB" : "full size",
+-                     libre, used / 1048576.0, budget / 1048576.0);
+-                niveau_vu = niveau;
+-            }
+-        }
+-        evict_unreferenced(niveau == 2 ? 0 : niveau == 1 ? std::min<uint64_t>(UNREF_CAP, 256ull << 20) : UNREF_CAP);
+-        if (niveau == 2)
++    if (frame % 60 == 0 && settings().memory_saver) {
++        uint64_t used = 0, budget = 0;
++        vram_usage(&used, &budget);
++        update_import_limit(budget);
++        const uint64_t direct = ps5_direct_headroom();
++        const int level = sar::renderer_pressure(g_memoire_niveau, direct, used, budget);
++        const uint64_t cap = sar::reusable_image_bytes(level, UNREF_CAP);
++        if (level != g_memoire_niveau) {
++            HLOG("vk", "PS5 cache level %d, inactive image cap %llu MiB, direct headroom %llu MiB, GPU %llu/%llu MiB",
++                 level, (unsigned long long)(cap >> 20), (unsigned long long)(direct >> 20),
++                 (unsigned long long)(used >> 20), (unsigned long long)(budget >> 20));
++            g_memoire_niveau = level;
++        }
++        evict_unreferenced(cap);
++        if (level == 2) {
+             while (evict_import(120)) {}
+-        if (g_memoire_niveau >= 2) vram_blocs_vides_rendre("less than 3 GB of commit free");
+-        else if (vram_pleine) vram_blocs_vides_rendre("video memory over 85 % of its budget");
+-    }
+-    // Windows a refusé de la mémoire au jeu (memory.cpp, mem_pression) : les images sans objet et les fenêtres d'import
+-    // qui ne servent pas à l'image en cours sont rendues tout de suite, pendant que le fil fautif réessaie.
+-    static int pression_vue = 0;
+-    if (const int pr = mem_pression(); pr != pression_vue) {
+-        const bool premier = !pression_vue;
+-        pression_vue = pr;
+-        const uint64_t avant = g.unref_bytes, imp = g.imported;
++        }
++        if (level > 0) vram_blocs_vides_rendre("PS5 memory pressure");
++    }
++    static int last_direct_pressure = 0;
++    const int direct_pressure = mem_pression();
++    if (direct_pressure > last_direct_pressure) {
++        const uint64_t images = g.unref_bytes, imports = g.imported;
+         evict_unreferenced(0);
+         while (evict_import(2)) {}
+-        vram_blocs_vides_rendre("memory refused");
+-        if (premier)
+-            HLOG("vk", "memory pressure: %.0f MB of orphaned images and %.0f MB of import windows released",
+-                 (avant - g.unref_bytes) / 1048576.0, (imp - g.imported) / 1048576.0);
++        vram_blocs_vides_rendre("direct memory pressure increased");
++        HLOG("vk", "Direct memory pressure %d: released %llu MiB of inactive images and %llu MiB of imports",
++             direct_pressure, (unsigned long long)((images - g.unref_bytes) >> 20),
++             (unsigned long long)((imports - g.imported) >> 20));
++    }
++    last_direct_pressure = direct_pressure;
++    if (frame % 60 == 0) replenish_compiler_workspace();
++    if (settings().memory_saver && frame % 8 == 0) trim_resident_textures();
++    if (frame % 300 == 0) {
++        uint64_t used = 0, budget = 0;
++        if (vram_usage(&used, &budget))
++            HLOG("vk", "GPU heap %llu/%llu MiB; transfer reserve %llu/%llu MiB",
++                 (unsigned long long)(used >> 20), (unsigned long long)(budget >> 20),
++                 (unsigned long long)(g_arene.pris >> 20), (unsigned long long)(g_arene.taille >> 20));
+     }
+     if (frame % 600 == 0) pcache_save_later();   // pipelines créés depuis la dernière sauvegarde (toutes les 10 min au plus)
+     if (frame == 1 || frame % 600 == 0)
+@@ -9305,11 +9876,9 @@
+     }
+     if (carte && frame % 20 == 0) {
+         static uint64_t vu = 0;
+-        PROCESS_MEMORY_COUNTERS pmc{};
+-        pmc.cb = sizeof pmc;
+-        K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc);
+-        if (frame % 600 == 0 || pmc.PagefileUsage > vu + (512ull << 20)) {
+-            vu = pmc.PagefileUsage;
++        const uint64_t committed = guest_committed();
++        if (frame % 600 == 0 || (committed > vu && committed - vu > (512ull << 20))) {
++            vu = committed;
+             if (frame % 600) HLOG("vk", "frame %llu, memory: %s", (unsigned long long)frame, ram_text().c_str());
+             if (frame % 600)
+                 HLOG("vk", "frame %llu: %llu textures uploaded (%.0f MB), %zu images (%llu freed, %.0f MB orphaned)%s",
+@@ -9322,6 +9891,23 @@
+     return true;
+ }
+ 
++uint64_t sar_texture_storage_size(const nvn::TexBuilder& b) {
++    const FmtInfo fmt = nvn_format(b.format);
++    return sar::texture_storage({b.w, b.h, b.d, b.target, b.levels, b.samples, fmt.bpp,
++        is_compressed(fmt.vk) ? 4u : 1u, b.stride, b.packaged, fmt.vk != VK_FORMAT_UNDEFINED, b.layout[0]});
++}
++
++bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
++    return present_impl(texkey,frame,crop,false);
++}
++extern "C" void sar_boot_tick() {
++    if (!boot_active.load(std::memory_order_relaxed)) return;
++    static std::atomic<uint64_t> next_ms{0};
++    const uint64_t now=boot_clock_ms();
++    uint64_t next=next_ms.load();
++    if(now<next || !next_ms.compare_exchange_strong(next,now+150)) return;
++    present_impl(0,0,nullptr,true);
++}
+ }  // namespace vkr
+ 
+ // Menu en jeu (menu.h) : la technique en service, dite sous les lignes de l'onglet Graphismes

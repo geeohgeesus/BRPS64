@@ -1,0 +1,384 @@
+--- a/nvn_cmd.cpp
++++ b/nvn_cmd.cpp
+@@ -17,8 +17,15 @@
+ #endif
+ 
+ #include <cmath>
+-#include <deque>
++#include "sar_command_history.h"
++#include "sar_texture_views.h"
+ #include <set>
++#include <map>
++#include <memory>
++
++extern "C" const char* host_build_root();
++extern "C" int brps64_compile_runtime_shader(const char *, const char *, const void *, size_t,
++    const void *, size_t, const void *, size_t) __attribute__((weak));
+ 
+ namespace hos {
+ namespace nvn {
+@@ -152,40 +159,59 @@
+ // ================================================================ programmes
+ Table<ProgramInfo> g_progb;   // constructeurs (ProgramBuilder)
+ 
+-void dump_range(const char* path, uint64_t addr, uint64_t size) {
+-    uint64_t n = 0;
+-    while (n < size && mem_valid(addr + n, std::min<uint64_t>(0x1000, size - n))) n += std::min<uint64_t>(0x1000, size - n);
+-    if (!n) return;
+-    if (FILE* f = fopen(path, "wb")) {
+-        fwrite((const void*)addr, 1, n, f);
+-        fclose(f);
+-    }
+-}
+-
+-// Lit les étages (NVNshaderData = { adresse GPU du code, section de contrôle }). Un étage encore inconnu (ni
+-// traduit dans shader_cache/, ni déjà vidé dans shaders/) est écrit dans build/full/shaders/ pour la
+-// traduction hors ligne (shaders/shaderc.py) : une partie qui atteint un passage nouveau rapporte ses shaders.
+-// RECOMP_DUMP_SHADERS=1 : tous les étages ; RECOMP_NO_SHADER_DUMP=1 : aucun.
+-// (Depuis le 2026-11-09, shaders/ contient aussi tous les paquets de shaders de la romfs, extraits hors ligne.)
+-static bool file_exists(const char* p) { return _access(p, 0) == 0; }
+-static bool stage_known(const std::string& hash, uint64_t i) {
+-    char p[160];
+-    snprintf(p, sizeof p, "shader_cache/%s.meta", hash.c_str());
+-    if (file_exists(p)) return true;
+-    snprintf(p, sizeof p, "shaders/h%s_%llu.bin", hash.c_str(), (unsigned long long)i);
+-    if (file_exists(p)) return true;
+-    snprintf(p, sizeof p, "shaders/h%s_r.bin", hash.c_str());   // extrait de la romfs
+-    return file_exists(p);
++// Store runtime-created stages beside the shader cache for the active backup.
++static bool dump_shader_range(const std::string& path, uint64_t addr, uint64_t size) {
++    if (!size || !mem_valid(addr, size)) return false;
++    const std::string temporary = path + ".part";
++    FILE* f = fopen(temporary.c_str(), "wb");
++    if (!f) return false;
++    const bool written = fwrite(P<uint8_t>(addr), 1, size, f) == size;
++    const bool closed = fclose(f) == 0;
++    if (written && closed && rename(temporary.c_str(), path.c_str()) == 0) return true;
++    remove(temporary.c_str());
++    return false;
++}
++
++static bool stage_known(const std::string& root, const std::string& hash, const std::string& prefix) {
++    const auto cache = root + "/shader-cache/" + hash;
++    return (_access((cache + ".meta").c_str(), 0) == 0 && _access((cache + ".spv").c_str(), 0) == 0)
++        || (_access((prefix + ".ctl").c_str(), 0) == 0 && _access((prefix + ".bin").c_str(), 0) == 0);
++}
++
++struct RegisteredShader {
++    std::vector<uint8_t> control, code, constants;
++};
++
++static std::mutex source_lock;
++static std::map<std::string, RegisteredShader> pending_shaders;
++static std::set<std::string> checked_shaders;
++
++static void remember_shader(const ShaderStage &stage) {
++    if (!brps64_compile_runtime_shader || (stage.stage != 0 && stage.stage != 1 && stage.stage != 5)) return;
++    std::lock_guard<std::mutex> lock(source_lock);
++    if (!checked_shaders.insert(stage.hash).second) return;
++    const std::string stem = std::string(host_build_root()) + "/shader-cache/" + stage.hash;
++    if (_access((stem + ".meta").c_str(), 0) == 0 && _access((stem + ".spv").c_str(), 0) == 0) return;
++
++    // The game can reuse its control and code storage as soon as registration returns.
++    RegisteredShader &raw = pending_shaders[stage.hash];
++    const auto ctl = P<uint8_t>(stage.ctl), code = P<uint8_t>(stage.code);
++    const size_t ctl_size = mem_valid(stage.ctl, 0x100) ? 0x100 : 0xe0;
++    raw.control.assign(ctl, ctl + ctl_size);
++    raw.code.assign(code, code + stage.size);
++    const auto bounds = P<uint32_t>(stage.ctl);
++    const uint32_t lo = bounds[0x40 / 4], hi = bounds[0x44 / 4];
++    if (hi > lo && lo >= stage.size && hi - lo <= 65536 && stage.code <= UINT64_MAX - hi &&
++        mem_valid(stage.code + lo, hi - lo)) raw.constants.assign(code + lo, code + hi);
+ }
+ 
+ ProgramInfo read_stages(uint64_t count, uint64_t stages) {
+     ProgramInfo pi;
+     static const bool dump_all = getenv("RECOMP_DUMP_SHADERS") != nullptr;
+     static const bool no_dump = getenv("RECOMP_NO_SHADER_DUMP") != nullptr;
+-    static std::atomic<int> seq{0};
+     static std::mutex dlk;
+     static std::set<std::string> dumped;
+-    if (!stages || !mem_valid(stages, 16 * count)) return pi;
++    if (!stages || count > 6 || !mem_valid(stages, 16 * count)) return pi;
+     for (uint64_t i = 0; i < count; i++) {
+         uint64_t code = P<uint64_t>(stages)[2 * i], ctl = P<uint64_t>(stages)[2 * i + 1];
+         if (!ctl || !mem_valid(ctl, 0xe0) || P<uint32_t>(ctl)[0] != 0x98761234) continue;
+@@ -193,7 +219,7 @@
+         st.code = code;
+         st.ctl = ctl;
+         st.size = P<uint32_t>(ctl)[0x38 / 4];
+-        if (!mem_valid(code, st.size)) continue;
++        if (st.size < 4 || st.size > (32u << 20) || !mem_valid(code, st.size)) continue;
+         uint32_t sph0 = P<uint32_t>(code)[0];
+         if ((sph0 & 0x1f) >= 1 && (sph0 & 0x1f) <= 2 && ((sph0 >> 5) & 0x1f) == 4) {
+             // type SPH (1 sommets, 2 contrôle tess., 3 évaluation tess., 4 géométrie, 5 fragments)
+@@ -205,28 +231,27 @@
+             st.stage = 5;   // calcul
+         }
+         st.hash = sha1_16(P<uint8_t>(code), st.size);
+-        if (st.stage >= 0) pi.stages.push_back(st);
++        if (st.stage >= 0) {
++            remember_shader(st);
++            pi.stages.push_back(st);
++        }
+         if (!no_dump) {
+             std::lock_guard<std::mutex> lk(dlk);
+-            if (dumped.insert(st.hash).second && (dump_all || !stage_known(st.hash, i))) {
+-                if (!dump_all)
+-                    HLOG("nvn", "unknown shader %s saved to shaders/ (to translate: python shaders/shaderc.py)",
+-                         st.hash.c_str());
+-                _mkdir("shaders");
+-                seq++;
+-                // nommés par empreinte : un nouveau lancement n'écrase pas les vidages précédents
+-                char p[128];
+-                snprintf(p, sizeof p, "shaders/h%s_%llu.ctl", st.hash.c_str(), (unsigned long long)i);
+-                dump_range(p, ctl, 0x2000);
+-                snprintf(p, sizeof p, "shaders/h%s_%llu.bin", st.hash.c_str(), (unsigned long long)i);
+-                dump_range(p, code, st.size);
+-                // banque constante 1 du programme (tables de saut de BRX, constantes) : après le code,
+-                // de ctl+0x40 à ctl+0x44 (décalages dans le tampon du code)
+-                uint32_t c0 = P<uint32_t>(ctl)[0x40 / 4], c1 = P<uint32_t>(ctl)[0x44 / 4];
+-                if (c1 > c0 && c0 >= st.size && c1 - c0 <= 0x10000 && mem_valid(code + c0, c1 - c0)) {
+-                    snprintf(p, sizeof p, "shaders/h%s_%llu.cb1", st.hash.c_str(), (unsigned long long)i);
+-                    dump_range(p, code + c0, c1 - c0);
+-                }
++            if (dumped.insert(st.hash).second) {
++                const std::string root = host_build_root();
++                const auto dir = root + "/shaders";
++                const auto prefix = dir + "/h" + st.hash + "_" + std::to_string(i);
++                if (!dump_all && stage_known(root, st.hash, prefix)) continue;
++                if (_mkdir(dir.c_str()) != 0 && errno != EEXIST) continue;
++                // The translator needs at most 256 bytes of shader control data.
++                const uint64_t control_size = mem_valid(ctl, 0x100) ? 0x100 : 0xe0;
++                const bool control_ok = dump_shader_range(prefix + ".ctl", ctl, control_size);
++                const uint32_t c0 = P<uint32_t>(ctl)[0x40 / 4], c1 = P<uint32_t>(ctl)[0x44 / 4];
++                bool constants_ok = true;
++                if (c1 > c0 && c0 >= st.size && c1 - c0 <= 0x10000 && mem_valid(code + c0, c1 - c0))
++                    constants_ok = dump_shader_range(prefix + ".cb1", code + c0, c1 - c0);
++                if (control_ok && constants_ok && dump_shader_range(prefix + ".bin", code, st.size))
++                    HLOG("nvn", "Saved runtime shader %s with this backup", st.hash.c_str());
+             }
+         }
+     }
+@@ -237,15 +262,17 @@
+ // l'effet <tab> étage:empreinte … », écrite quand le nom et les étages sont connus. Sert à retrouver les shaders
+ // d'un effet signalé (ex. vfx_charged_shot_…), les shaders extraits de la romfs n'ayant pas de nom.
+ static void record_program(const ProgramInfo& p) {
+-    if (p.label.empty() || p.stages.empty()) return;
++    static const bool catalog = getenv("RECOMP_DUMP_SHADERS") && !getenv("RECOMP_NO_SHADER_DUMP");
++    if (!catalog || p.label.empty() || p.stages.empty()) return;
+     std::string line = p.label + "\t";
+     for (auto& st : p.stages) line += std::to_string(st.stage) + ":" + st.hash + " ";
+     static std::mutex lk;
+     static std::set<std::string> seen;
+     std::lock_guard<std::mutex> g(lk);
+     if (!seen.insert(line).second) return;
+-    _mkdir("shaders");
+-    if (FILE* f = fopen("shaders/programmes.txt", "a")) {
++    const std::string dir = std::string(host_build_root()) + "/shaders";
++    if (_mkdir(dir.c_str()) != 0 && errno != EEXIST) return;
++    if (FILE* f = fopen((dir + "/programmes.txt").c_str(), "a")) {
+         fprintf(f, "%s\n", line.c_str());
+         fclose(f);
+     }
+@@ -301,19 +328,55 @@
+ NVN(nvnSamplerSetDebugLabel) { (void)ctx; }
+ 
+ // ================================================================ vues de texture
+-// La taille de NVNtextureView diffère entre NVN1 et NVN2 : on n'écrit que l'identifiant (8 octets)
+-// dans l'objet, ses champs sont côté hôte (ViewInfo, nvn_exec.h).
+-NVN(nvnTextureViewSetDefaults) { g_view.create(A(0)); }
+-NVN(nvnTextureViewSetFormat) { auto& v = g_view[A(0)]; v.format = (uint32_t)A(1); v.flags |= 1; }
+-NVN(nvnTextureViewSetTarget) { auto& v = g_view[A(0)]; v.target = (uint32_t)A(1); v.flags |= 2; }
+-NVN(nvnTextureViewSetLevels) { auto& v = g_view[A(0)]; v.base_level = (uint32_t)A(1); v.num_levels = (uint32_t)A(2); v.flags |= 4; }
+-NVN(nvnTextureViewSetLayers) { auto& v = g_view[A(0)]; v.min_layer = (uint32_t)A(1); v.num_layers = (uint32_t)A(2); v.flags |= 8; }
++// An NVN texture view is a value object. Keep its eight-byte guest token
++// copyable and share each distinct immutable set of fields across draws.
++static SarTextureViews<ViewInfo> texture_views;
++
++NVN(nvnTextureViewSetDefaults) {
++    const auto count = texture_views.reset(P<void>(A(0)));
++    if (count == 1 || (count & 65535) == 0) {
++        HLOG("nvn", "texture views: %llu resets, %zu distinct states",
++             (unsigned long long)count, texture_views.size());
++    }
++}
++NVN(nvnTextureViewSetFormat) {
++    texture_views.update(P<void>(A(0)), [ctx](ViewInfo& v) {
++        v.format = (uint32_t)A(1);
++        v.flags |= 1;
++    });
++}
++NVN(nvnTextureViewSetTarget) {
++    texture_views.update(P<void>(A(0)), [ctx](ViewInfo& v) {
++        v.target = (uint32_t)A(1);
++        v.flags |= 2;
++    });
++}
++NVN(nvnTextureViewSetLevels) {
++    texture_views.update(P<void>(A(0)), [ctx](ViewInfo& v) {
++        v.base_level = (uint32_t)A(1);
++        v.num_levels = (uint32_t)A(2);
++        v.flags |= 4;
++    });
++}
++NVN(nvnTextureViewSetLayers) {
++    texture_views.update(P<void>(A(0)), [ctx](ViewInfo& v) {
++        v.min_layer = (uint32_t)A(1);
++        v.num_layers = (uint32_t)A(2);
++        v.flags |= 8;
++    });
++}
+ NVN(nvnTextureViewSetSwizzle) {
+-    auto& v = g_view[A(0)];
+-    for (int i = 0; i < 4; i++) v.swizzle[i] = (uint8_t)A(1 + i);
+-    v.flags |= 16;
+-}
+-NVN(nvnTextureViewSetDepthStencilMode) { auto& v = g_view[A(0)]; v.ds_mode = (uint32_t)A(1); v.flags |= 32; }
++    texture_views.update(P<void>(A(0)), [ctx](ViewInfo& v) {
++        for (int i = 0; i < 4; ++i) v.swizzle[i] = (uint8_t)A(1 + i);
++        v.flags |= 16;
++    });
++}
++NVN(nvnTextureViewSetDepthStencilMode) {
++    texture_views.update(P<void>(A(0)), [ctx](ViewInfo& v) {
++        v.ds_mode = (uint32_t)A(1);
++        v.flags |= 32;
++    });
++}
+ 
+ // ================================================================ pools de textures / d'échantillonneurs
+ NVN(nvnTexturePoolInitialize) {   // (pool, memoryPool, offset, numDescriptors)
+@@ -329,7 +392,7 @@
+     d.tex = obj_key(A(2));
+     d.tex_addr = A(2);
+     ViewInfo v;
+-    if (A(3) && g_view.find(A(3), &v)) d.view = v;
++    if (A(3) && texture_views.read(P<const void>(A(3)), v)) d.view = v;
+     auto& p = g_texpool[A(0)];
+     std::lock_guard<std::mutex> lk(g_desc_lk);
+     p.desc[(uint32_t)A(1)] = d;
+@@ -369,13 +432,11 @@
+ 
+ // ================================================================ tampons de commandes
+ struct CmdBuf {
+-    std::shared_ptr<std::vector<Op>> ops;
+-    size_t dernier = 0;   // commandes de l'enregistrement précédent : capacité réservée au suivant
++    std::shared_ptr<sar::CommandList<Op>> ops;
+ };
+ Table<CmdBuf> g_cmd;
+ std::mutex g_handles_lk;
+-std::unordered_map<uint64_t, std::shared_ptr<std::vector<Op>>> g_handles;
+-std::deque<uint64_t> g_handle_order;
++sar::CommandHistory<Op> g_handles;
+ std::atomic<uint64_t> g_next_handle{0x10000};
+ 
+ // Tampon en cours d'enregistrement (soir du 2026-11-12). Le jeu enregistre ≈ 36 000 commandes par image dans les scènes
+@@ -383,17 +444,17 @@
+ // son tampon. Chaque fil retient maintenant le dernier tampon où il a écrit ; g_rec_gen change dès qu'un tampon
+ // commence, finit, apparaît ou disparaît, et la recherche est alors refaite. RECOMP_NO_REC_CACHE=1 : comme avant.
+ std::atomic<uint64_t> g_rec_gen{1};
+-std::vector<Op>* rec(CPUState* ctx) {
++sar::CommandList<Op>* rec(CPUState* ctx) {
+     static const bool sans = getenv("RECOMP_NO_REC_CACHE") != nullptr;
+     struct Dernier {
+         uint64_t obj = 0, gen = 0;
+-        std::vector<Op>* ops = nullptr;
++        sar::CommandList<Op>* ops = nullptr;
+     };
+     thread_local Dernier d;
+     const uint64_t obj = A(0), gen = g_rec_gen.load(std::memory_order_acquire);
+     if (d.ops && d.obj == obj && d.gen == gen && !sans) return d.ops;
+     auto& c = g_cmd[obj];
+-    if (!c.ops) c.ops = std::make_shared<std::vector<Op>>();
++    if (!c.ops) c.ops = std::make_shared<sar::CommandList<Op>>();
+     d.obj = obj, d.gen = gen, d.ops = c.ops.get();
+     return d.ops;
+ }
+@@ -432,26 +493,22 @@
+ NVN(nvnCommandBufferGetControlMemoryFree) { R(ctx, 0x10000); }
+ NVN(nvnCommandBufferBeginRecording) {
+     auto& c = g_cmd[A(0)];
+-    auto ops = std::make_shared<std::vector<Op>>();
+-    // capacité de l'enregistrement précédent de ce tampon, plus un huitième : le vecteur ne grandit plus par doublements
+-    ops->reserve(std::min<size_t>(c.dernier + c.dernier / 8 + 16, 65536));
+-    c.ops = std::move(ops);
++    c.ops = std::make_shared<sar::CommandList<Op>>();
+     g_rec_gen.fetch_add(1, std::memory_order_release);
+ }
+ NVN(nvnCommandBufferEndRecording) {
+     auto& c = g_cmd[A(0)];
+-    auto ops = c.ops ? c.ops : std::make_shared<std::vector<Op>>();
+-    c.dernier = ops->size();
++    auto ops = c.ops ? c.ops : std::make_shared<sar::CommandList<Op>>();
+     c.ops.reset();
+     g_rec_gen.fetch_add(1, std::memory_order_release);
+     uint64_t h = g_next_handle++;
+     std::lock_guard<std::mutex> lk(g_handles_lk);
+-    g_handles[h] = ops;
+-    g_handle_order.push_back(h);
+-    // les handles sont rarement resoumis : on garde les 4096 derniers
+-    while (g_handle_order.size() > 4096) {
+-        g_handles.erase(g_handle_order.front());
+-        g_handle_order.pop_front();
++    g_handles.record(h, std::move(ops));
++    if ((h & 2047u) == 0) {
++        HLOG("nvn", "command lists=%zu, heap=%zu MiB, packed=%zu MiB, restored=%llu, misses=%llu, archive failures=%llu",
++             g_handles.count(), g_handles.heap_size() >> 20, g_handles.archive_size() >> 20,
++             (unsigned long long)g_handles.restore_count(), (unsigned long long)g_handles.missed_count(),
++             (unsigned long long)g_handles.failed_count());
+     }
+     R(ctx, h);
+ }
+@@ -569,7 +626,7 @@
+ static void view_level_layer(uint64_t view, uint32_t* out) {
+     out[0] = out[1] = 0;
+     ViewInfo v;
+-    if (view && g_view.find(view, &v)) {
++    if (view && texture_views.read(P<const void>(view), v)) {
+         if (v.flags & 4) out[0] = v.base_level;
+         if (v.flags & 8) out[1] = v.min_layer;
+     }
+@@ -801,17 +858,39 @@
+ // ================================================================ file
+ NVN(nvnQueueSubmitCommands) {   // (queue, count, const NVNcommandHandle*)
+     int n = (int)A(1);
+-    std::vector<std::shared_ptr<std::vector<Op>>> lists;
++    std::vector<std::shared_ptr<sar::CommandList<Op>>> lists;
+     {
+         std::lock_guard<std::mutex> lk(g_handles_lk);
+         for (int i = 0; i < n; i++) {
+-            auto it = g_handles.find(P<uint64_t>(A(2))[i]);
+-            if (it != g_handles.end()) lists.push_back(it->second);
++            auto list = g_handles.submit(P<uint64_t>(A(2))[i]);
++            if (list) lists.push_back(std::move(list));
+         }
+     }
+     for (auto& l : lists) gpu_submit(l);   // exécution asynchrone (thread GPU, nvn_gpu.cpp)
+ }
+ 
+ }  // namespace
++
++bool compile_registered_shader(const std::string &hash) {
++    RegisteredShader raw;
++    {
++        std::lock_guard<std::mutex> lock(source_lock);
++        auto it = pending_shaders.find(hash);
++        if (it == pending_shaders.end()) return false;
++        raw = std::move(it->second);
++        pending_shaders.erase(it);
++    }
++    const std::string dir = std::string(host_build_root()) + "/shader-cache";
++    int result = brps64_compile_runtime_shader(dir.c_str(), hash.c_str(), raw.control.data(), raw.control.size(),
++        raw.code.data(), raw.code.size(), raw.constants.data(), raw.constants.size());
++    if (result < 0) {
++        std::lock_guard<std::mutex> lock(source_lock);
++        checked_shaders.erase(hash); // Allow a fresh registration to retry a transient compiler failure.
++    }
++    HLOG("nvn", "Game-requested shader %s: %s", hash.c_str(),
++         result > 0 ? "compiled on PS5" : result == 0 ? "unsupported instruction or stage" : "compile error");
++    return result > 0;
++}
++
+ }  // namespace nvn
+ }  // namespace hos

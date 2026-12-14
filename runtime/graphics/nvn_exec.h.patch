@@ -1,0 +1,25 @@
+--- a/nvn_exec.h
++++ b/nvn_exec.h
+@@ -2,6 +2,7 @@
+ // exécution (nvn_exec.cpp → moteur de rendu Vulkan).
+ #pragma once
+ #include "nvn.h"
++#include "sar_command_list.h"
+ 
+ #include <memory>
+ 
+@@ -115,12 +116,12 @@
+ std::string sha1_16(const uint8_t* d, size_t n);
+ 
+ // Exécute une liste de commandes (soumission à la file).
+-void nvn_execute(const std::vector<Op>& ops);
++void nvn_execute(const sar::CommandList<Op>& ops);
+ // Présentation d'une texture de fenêtre (nvnQueuePresentTexture).
+ void nvn_present(uint64_t texture_obj, uint64_t frame);
+ 
+ // file d'exécution « GPU » (nvn_gpu.cpp) : soumissions exécutées dans l'ordre par un thread dédié
+-void gpu_submit(std::shared_ptr<std::vector<Op>> ops);
++void gpu_submit(std::shared_ptr<sar::CommandList<Op>> ops);
+ void gpu_present(uint64_t texkey, uint64_t frame, const int32_t* crop, const float* clear);
+ void gpu_fence(uint64_t sync);
+ void gpu_wait_sync(uint64_t sync);

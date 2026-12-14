@@ -1,0 +1,54 @@
+--- a/nvn_gpu.cpp
++++ b/nvn_gpu.cpp
+@@ -39,7 +39,7 @@
+ 
+ struct Item {
+     enum Kind { Cmds, Present, Fence, Wait, Flush, PoolReleased, TextureReleased } k = Cmds;
+-    std::shared_ptr<std::vector<Op>> ops;
++    std::shared_ptr<sar::CommandList<Op>> ops;
+     uint64_t a = 0, b = 0, q = 0;   // q : tick de mise en file (présentation)
+     int32_t crop[4] = {0, 0, 0, 0};
+     float clear[4] = {0, 0, 0, 1};
+@@ -190,6 +190,8 @@
+     }
+ }
+ 
++extern "C" void svc_retry_physical_releases();
++
+ void gpu_thread() {
+     for (;;) {
+         Item it;
+@@ -229,6 +231,8 @@
+             g_busy = false;   // (une présentation a déjà quitté g_presents dans run_item)
+             g_idle_cv.notify_all();
+         }
++        if (it.k == Item::PoolReleased || (it.k == Item::Present && it.b % 8 == 0))
++            svc_retry_physical_releases();
+     }
+ }
+ 
+@@ -270,7 +274,7 @@
+ }
+ 
+ // ---------------------------------------------------------------- file GPU
+-void gpu_submit(std::shared_ptr<std::vector<Op>> ops) {
++void gpu_submit(std::shared_ptr<sar::CommandList<Op>> ops) {
+     {   // les FenceSync de la liste deviennent « en attente » dès la soumission
+         std::lock_guard<std::mutex> lk(g_sync_lk);
+         for (const Op& o : *ops)
+@@ -327,6 +331,15 @@
+ }
+ // Pool libéré par le jeu : ses imports Vulkan sont retirés dans l'ordre de la file, après les commandes déjà
+ // soumises qui pouvaient encore le lire (vkr::pools_released).
++extern "C" uint64_t sar_gpu_discard_idle_physical(uint64_t, uint64_t);
++extern "C" uint64_t sar_gpu_discard_physical(uint64_t addr, uint64_t size) {
++    // Ordered commands can still hold a pool after the guest unregisters it.
++    // Keep the backing whenever a queued or executing command may reference it.
++    std::unique_lock<std::mutex> queue(g_q_lk, std::try_to_lock);
++    if (!queue.owns_lock() || g_busy || !g_q.empty()) return 0;
++    return sar_gpu_discard_idle_physical(addr, size);
++}
++
+ void gpu_pool_released(uint64_t addr, uint64_t size) {
+     Item it;
+     it.k = Item::PoolReleased;

@@ -1,0 +1,35 @@
+{
+  "spaceanimalsrecomp": {
+    "repo": "https://github.com/SerenityG4K/SpaceAnimalsRecomp.git",
+    "commit": "c2b720d306d9d84173713f5d8e90ad5f6e8140f2",
+    "note": "Fetched by python3 -m builder fetch-upstream and by --lift / --shaders. Not vendored."
+  },
+  "ps5_kit": {
+    "url": "https://github.com/Cloudiny/dkb-ps5-recomp/releases/download/ps5-kit-v1/ps5-kit-v1.tar.zst",
+    "sha256": "57f1c2a98b915eae28435387452bb91979a6b14847ffc9cc42a94903a4596081",
+    "note": "Downloaded into .deps/ps5-kit. Contains the PS5 clang, lld, ps5-native-tool, RADV, and libc.prx."
+  },
+  "python": [
+    {
+      "name": "zstandard",
+      "version": "0.25.0",
+      "import": "zstandard"
+    },
+    {
+      "name": "lz4",
+      "version": "4.4.5",
+      "import": "lz4.block"
+    },
+    {
+      "name": "capstone",
+      "version": "5.0.7",
+      "import": "capstone"
+    }
+  ],
+  "glslang": {
+    "version": "16.6.0",
+    "url": "https://github.com/KhronosGroup/glslang/releases/download/16.6.0/glslang-16.6.0-linux-x86_64-release.zip",
+    "sha256": "a3fc4f083b1793eb53e55fa3577ac9649ffbe0340715e30d116290fb5382393f",
+    "note": "Downloaded into .deps/glslang when --shaders runs. Same release SpaceAnimalsRecomp pins for Linux."
+  }
+}

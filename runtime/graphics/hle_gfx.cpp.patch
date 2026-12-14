@@ -1,0 +1,94 @@
+--- a/hle_gfx.cpp
++++ b/hle_gfx.cpp
+@@ -14,10 +14,13 @@
+ #include "settings.h"
+ #include "vk_render.h"
+ 
++#include "debug_menu.h"
++namespace hos::vkr { uint64_t sar_texture_storage_size(const nvn::TexBuilder&); }
++
+ #ifdef _WIN32
+ #include <direct.h>
+ #else
+-#include "plat_linux.h"
++#include "sar_gpu_platform.h"
+ #endif
+ 
+ #include <array>
+@@ -28,6 +31,7 @@
+ #include <utility>
+ 
+ namespace hos {
++void sar_make_idle_event(CPUState*, uint64_t);
+ namespace {
+ using namespace nvn;
+ 
+@@ -49,7 +53,7 @@
+     R(ctx, 0);
+ }
+ void camera_conn_event(CPUState* ctx) {   // (SystemEventType*) : jamais signalé
+-    hle_make_system_event(ctx, A(0));
++    sar_make_idle_event(ctx, A(0));
+     R(ctx, 0);
+ }
+ void gs_true(CPUState* ctx) { R(ctx, 1); }
+@@ -76,18 +80,12 @@
+ // Index = valeur de nn::vi::BufferMaxResolution (table du moteur : 720p, 1080p, 1440p, 2160p).
+ const uint32_t kDisplayW[4] = {1280, 1920, 2560, 3840}, kDisplayH[4] = {720, 1080, 1440, 2160};
+ int display_mode() {
+-    static int m = [] {
+-        int v = settings().resolution;   // recomp.ini : resolution (0 = auto)
+-        if (v <= 0) {   // auto : plus grand mode qui tient dans l'écran principal de l'hôte
+-            int sw = 0, sh = 0;
+-            gfx_screen_size(&sw, &sh);
+-            v = sw >= 3840 && sh >= 2160 ? 2160 : sw >= 2560 && sh >= 1440 ? 1440 : sw >= 1920 && sh >= 1080 ? 1080 : 720;
+-        }
+-        int mode = v >= 2160 ? 3 : v >= 1440 ? 2 : v >= 1080 ? 1 : 0;
+-        HLOG("gfx", "virtual display: %ux%u at %d Hz", kDisplayW[mode], kDisplayH[mode], settings().refresh_rate);
+-        return mode;
+-    }();
+-    return m;
++    const int height = barrel_render_height();
++    const int mode = height == 720 ? 0 : 1;
++    static std::atomic<int> last{-1};
++    if (last.exchange(mode) != mode)
++        HLOG("gfx", "game queried virtual display %ux%u at target %d", kDisplayW[mode], kDisplayH[mode], barrel_active_fps());
++    return mode;
+ }
+ 
+ void vi_list_displays(CPUState* ctx) {   // DisplayInfo (0x60 o) : nom[0x40], bool limite, i64 nb calques, i64 l, i64 h
+@@ -97,8 +95,9 @@
+         memcpy(d, "Default", 8);
+         d[0x40] = 1;
+         *(int64_t*)(d + 0x48) = 1;
+-        *(int64_t*)(d + 0x50) = kDisplayW[display_mode()];   // lu par le moteur : taille de l'écran
+-        *(int64_t*)(d + 0x58) = kDisplayH[display_mode()];
++        const int mode = display_mode();
++        *(int64_t*)(d + 0x50) = kDisplayW[mode];
++        *(int64_t*)(d + 0x58) = kDisplayH[mode];
+     }
+     R(ctx, 1);
+ }
+@@ -112,7 +111,7 @@
+ // Fréquence annoncée au jeu : RECOMP_REFRESH (60 par défaut). Le régulateur de cadence du moteur
+ // cale ses présentations sur l'historique nn::vi::ListFrameHistory : sans lui il ajoute une
+ // période entière après le travail de l'image (≈ 20 ms → 50 img/s).
+-uint32_t refresh_hz() { return (uint32_t)settings().refresh_rate; }   // recomp.ini : refresh_rate
++uint32_t refresh_hz() { return (uint32_t)barrel_active_fps(); }   // recomp.ini : refresh_rate
+ uint64_t vblank_period() { return rt_cntfrq() / refresh_hz(); }   // en ticks du compteur invité (31,25 MHz)
+ // FrameInfo (0x28 o) : u64 état (2 = affichée), u64 numéro d'image, u64 ?, Tick, Tick
+ struct FrameRec { uint64_t num = 0, queued = 0, shown = 0; };
+@@ -478,12 +477,7 @@
+ NVN(nvnTextureBuilderGetFormat) { R(ctx, g_texb[A(0)].format); }
+ NVN(nvnTextureBuilderGetTarget) { R(ctx, g_texb[A(0)].target); }
+ NVN(nvnTextureBuilderGetStorageSize) {
+-    // format inconnu : 8 octets par texel, ×2 si mipmaps (surestimation sans danger)
+-    TexBuilder b = g_texb[A(0)];
+-    uint64_t n = (uint64_t)std::max(b.w, 1) * std::max(b.h, 1) * std::max(b.d, 1) * 8;
+-    if (b.levels > 1) n *= 2;
+-    if (b.samples > 1) n *= b.samples;
+-    R(ctx, (n + 0xFFFF) & ~0xFFFFull);
++    R(ctx, vkr::sar_texture_storage_size(g_texb[A(0)]));
+ }
+ NVN(nvnTextureBuilderGetStorageAlignment) { R(ctx, 0x10000); }
+ NVN(nvnTextureInitialize) {   // (texture, builder)
