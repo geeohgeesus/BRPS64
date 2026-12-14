@@ -4,7 +4,9 @@
 
 <h1 align="center">BarrelRollPS64 (BRPS64)</h1>
 
-<p align="center">Build and play your own <em>Star Fox</em> backup on your PS5.</p>
+<p align="center">A PS5 recompiler for the Nintendo Switch 2 version of <em>Star Fox</em>.</p>
+
+BRPS64 is my PS5 port of SpaceAnimalsRecomp. On the first launch, you select your own decrypted `.nup` backup. Your PS5 verifies it, translates the game code for its CPU, and compiles the graphics shaders for its GPU. It saves the finished build on the console. After that, open the **BRPS64** tile from Home to play.
 
 <p align="center">
   <a href="https://github.com/geeohgeesus/BRPS64/releases/latest"><strong>Downloads</strong></a> ·
@@ -12,16 +14,15 @@
   <a href="#controls">Controls</a> ·
   <a href="#performance-and-known-issues">Performance</a> ·
   <a href="#untested">Untested</a> ·
+  <a href="https://github.com/geeohgeesus/BRPS64/issues/new?template=bug_report.yml">Report a bug</a> ·
   <a href="#credits-and-license">Credits</a>
 </p>
-
-I wanted to put my backup next to the app, pick it up from the PS5 Home screen, and do the whole build right there. That’s what I made BRPS64 for. It’s my PS5 port of SpaceAnimalsRecomp. The first launch builds your copy of the game. After that, the same tile starts it.
 
 ## What you need
 
 | Requirement | Details |
 | --- | --- |
-| Console | A PS5 that can launch folder-based homebrew. Tested on a base PS5 with ShadowMount. |
+| Console | A PS5 that can launch folder-based homebrew. I built and tested the game on a **base PS5 running firmware 13.60** with ShadowMount. |
 | Player download | [PPSA96464.zip](https://github.com/geeohgeesus/BRPS64/releases/latest/download/PPSA96464.zip) · [Checksums](https://github.com/geeohgeesus/BRPS64/releases/latest/download/SHA256SUMS.txt) |
 | PS5 Home tile | **BRPS64** · title ID `PPSA96464` |
 | Your game backup | A decrypted `.nup` of *Star Fox* with update **2.0.0** (v131072), game title ID `0400E88025B1A000` |
@@ -83,6 +84,17 @@ I’m targeting 1080p at 60 fps on my base PS5. A copy built on my console made 
 - **Split-screen on one PS5.** Untested. BRPS64 reads one DualSense and has no second-player controller input.
 - **Local play between PS5s.** Untested and not implemented.
 - **Online multiplayer.** Untested.
+
+## Report a bug
+
+If BRPS64 crashes, freezes, or stops during setup, tell me what was on screen and what you did just before it happened. Include your PS5 model, firmware, and BRPS64 release if you know them. You can file a report even if the console didn’t write a log. [Report a bug](https://github.com/geeohgeesus/BRPS64/issues/new?template=bug_report.yml) · [Existing reports](https://github.com/geeohgeesus/BRPS64/issues)
+
+To find a log, open `/data/sar-ps5/logs/` with the file manager or FTP client you use for your PS5.
+
+- After a **crash back to Home**, copy the `crash-<number>.log` whose modification time matches the crash.
+- For a **freeze or a failed build**, or if the crash file is missing, copy the part of `boot.log` from the affected run. Each launch adds a new `0.000 [boot] logger open` line.
+
+Drop the file into **Crash or session log** on the issue form, or paste the relevant lines. Reports and attachments are public, so remove any personal details before posting.
 
 ## Building from source
 

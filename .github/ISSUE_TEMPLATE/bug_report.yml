@@ -1,0 +1,31 @@
+name: Bug report
+description: Report a BRPS64 crash, freeze, build failure, or gameplay issue on PS5.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Tell me the mission, cutscene, menu, or build step, what you expected, and what you saw instead.
+      placeholder: For example, the picture froze after a cutscene but I could still return to the PS5 Home screen.
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: PS5 model, firmware, and BRPS64 release
+      description: Include whichever details you know. The release tag is on the BRPS64 download page.
+      placeholder: "For example, base PS5, firmware 13.60, review-2026-12-14"
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How can I reproduce it?
+      description: List the steps and how often it happens. Include any relevant display settings or mission cheats. For a setup issue, mention where you kept the backup.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Crash or session log
+      description: |
+        This is optional. Use your PS5 file manager or FTP client to copy a log from `/data/sar-ps5/logs/`.
+        For a crash, look for the `crash-<number>.log` with the matching modification time. For a freeze or build failure, the relevant part of `boot.log` helps.
+        Drag the file here or paste an excerpt. Reports and attachments are public. Remove personal details and share only the relevant log.
