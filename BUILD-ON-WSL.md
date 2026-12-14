@@ -1,6 +1,6 @@
 # Building the BRPS64 player
 
-The PS5 app accepts the player’s supported decrypted backup and builds the game on the console. These instructions are for developers building the app itself.
+This is how I build the BRPS64 app for release. If you want to play, you can put your supported decrypted backup beside `eboot.bin` and build the game on the console. [Install and play](README.md#install-and-play)
 
 ## Linux build environment
 
@@ -64,7 +64,7 @@ python -m unittest discover -s tests -v
 python -m builder build --shell --out out/runtime-only
 ```
 
-The app files are in `out/runtime-only/PPSA96464/`. This title folder contains the player executable, its C runtime, Home artwork, title metadata, diagnostic symbols and `legal/`. Package that folder from its parent directory so the download name and the top-level folder both match the PS5 title ID.
+The app files are in `out/runtime-only/PPSA96464/`. This title folder contains the player executable, its C runtime, Home artwork, title metadata, diagnostic symbols and `legal/`. I package this clean build output from its parent directory. That gives the ZIP and its top-level folder the same name as the PS5 title ID. Add a personal `.nup` to the extracted or installed player after packaging.
 
 ```sh
 cd out/runtime-only

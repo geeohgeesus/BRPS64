@@ -24,6 +24,7 @@ extern "C" uint32_t ps5_pad_buttons(void);
 
 namespace {
 using namespace barrel_setup;
+constexpr char app_folder[] = "/app0";
 enum class Screen { Browse, Review, Working, Done, Error };
 struct Entry {
     std::string name, path;
@@ -62,6 +63,7 @@ void refresh(size_t at = 0) {
     entries.clear();
     screen = Screen::Browse;
     if (folders.empty()) {
+        entries.push_back({"BRPS64 folder", app_folder, true});
         entries.push_back({"Internal backups", root + "/backups", true});
         for (int i = 0; i < 8; ++i) {
             std::string path = "/mnt/usb" + std::to_string(i);
@@ -70,6 +72,7 @@ void refresh(size_t at = 0) {
         }
     } else {
         const std::string &path = folders.back().path;
+        const bool in_app_folder = path == app_folder;
         DIR *d = opendir(path.c_str());
         if (!d) {
             screen = Screen::Error;
@@ -82,8 +85,9 @@ void refresh(size_t at = 0) {
             ++seen;
             std::string name = e->d_name;
             if (name.empty() || name[0] == '.') continue;
-            std::string child = path + "/" + name;
             const bool backup = name.size() >= 4 && upper(name.substr(name.size() - 4)) == ".NUP";
+            if (in_app_folder && !backup) continue;
+            std::string child = path + "/" + name;
             unsigned type = e->d_type;
             if (type == DT_UNKNOWN) {
                 if (is_dir(child)) {
@@ -101,7 +105,7 @@ void refresh(size_t at = 0) {
                     continue;
                 }
             }
-            if (type == DT_DIR || (type == DT_REG && backup))
+            if ((type == DT_DIR && !in_app_folder) || (type == DT_REG && backup))
                 entries.push_back({name, child, type == DT_DIR});
         }
         closedir(d);
@@ -314,7 +318,7 @@ extern "C" int barrel_setup_begin(void) {
     if (errno != ENOENT) return 0;
     mkdir((root + "/backups").c_str(), 0755);
     refresh();
-    host_log_sync("setup", "First run. Select a decrypted backup from internal storage or USB.");
+    host_log_sync("setup", "First run. Select a backup from the BRPS64 folder, internal backups or USB.");
     sar_boot_progress(SAR_BOOT_START, 0, 0);
     sar_boot_progress(SAR_BOOT_SETUP, 0, 0);
     return 1;
@@ -350,8 +354,11 @@ extern "C" void barrel_setup_draw(void *surface) {
         line(192, folders.empty() ? "Select backup location" : folders.back().name);
         if (entries.empty()) {
             line(228, "No NUP backups here", pale);
-            if (folders.size() == 1)
-                c.text(32, 260, fit(folders.back().path, 92).c_str(), 1, pale);
+            if (folders.size() == 1) {
+                const std::string hint = folders.back().path == app_folder
+                    ? "Place your .nup beside eboot.bin, then press Triangle" : folders.back().path;
+                c.text(32, 260, fit(hint, 92).c_str(), 1, pale);
+            }
         }
         size_t top = cursor > 3 ? cursor - 3 : 0;
         for (size_t i = top; i < entries.size() && i < top + 4; ++i) {
