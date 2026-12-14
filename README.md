@@ -12,6 +12,7 @@ BRPS64 brings SpaceAnimalsRecomp to PlayStation 5. On the first launch, select a
   <a href="https://github.com/geeohgeesus/BRPS64/releases/latest"><strong>Downloads</strong></a> ·
   <a href="#install-and-play">Install and play</a> ·
   <a href="#controls">Controls</a> ·
+  <a href="#debug-menu">Debug menu</a> ·
   <a href="#performance-and-known-issues">Performance</a> ·
   <a href="#untested">Untested</a> ·
   <a href="https://github.com/geeohgeesus/BRPS64/issues/new?template=bug_report.yml">Report a bug</a> ·
@@ -67,9 +68,30 @@ The player lives in `/data/homebrew/PPSA96464/`. The default build data and sett
 | Backup picker | D-pad up/down, then X | Choose a folder or backup |
 | Backup picker | Triangle | Refresh the list after copying a backup or connecting a drive |
 | Setup | Circle | Go back or cancel the current operation |
-| In a mission | Options, then touchpad | Pause and open the game’s native debug menu |
+| In a mission | Options, then click the touchpad | Open the [debug menu](#debug-menu) |
 
-The mission menu includes PS5 display controls. Under **Arwing Settings**, **Infinite Wingman Health** keeps Slippy, Falco and Peppy at full health.
+## Debug menu
+
+During a mission, press **Options** to pause, then **click the touchpad** when the **Debug** prompt appears. Move up or down to highlight a row and left or right to change its value. To resume, press **Circle** to back out to the pause screen and select **Continue**.
+
+### Mission cheats
+
+Open **Arwing Settings** for the following controls.
+
+- **God Mode** prevents damage to your Arwing. **Unkillable** lets your shield take damage while keeping the Arwing alive.
+- **Infinite Wingman Health** keeps Slippy, Falco, and Peppy at full health.
+- **Infinite Bombs** replenishes your bombs. **Infinite Lives** preserves your spare lives. **Laser Upgrade** lets you choose single, twin, or hyper lasers.
+- The same page includes **Touch of Death**, **Speed**, and the **Increase Hits** and **Decrease Hits** buttons for the mission hit counter.
+
+The first debug screen also includes mission actions such as **End Mission** and **Warp**.
+
+### PS5 display settings
+
+The four display controls are at the bottom of the first debug screen.
+
+- **Render Resolution** sets the resolution the game renders at, either **720p** or **1080p**.
+- **TV Output Resolution** and **TV Refresh Rate** cycle through the output modes BRPS64 supports on your connected display.
+- **Frame Target** offers **30, 60, or 120 fps**. The same row shows the measured frame rate when available. The base PS5 campaign was tested at **1080p with a 60 fps target**.
 
 ## Performance and known issues
 
