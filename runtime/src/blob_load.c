@@ -1509,7 +1509,7 @@ static void import_thunk(CPUState *ctx) {
         if (want[0]) {
             slot = import_ensure(want);
         }
-#ifdef PS5_TARGET
+#if defined(PS5_TARGET) && !defined(SAR_PS5_NO_RADV)
         if (want[0]) {
             extern void *vk_icdGetInstanceProcAddr(void *instance, const char *pName);
             void *real = vk_icdGetInstanceProcAddr(NULL, want);
@@ -1524,7 +1524,7 @@ static void import_thunk(CPUState *ctx) {
         ctx->x[0] = slot;
         return;
     }
-#ifdef PS5_TARGET
+#if defined(PS5_TARGET) && !defined(SAR_PS5_NO_RADV)
     if (strcmp(name, "vkEnumerateInstanceVersion") == 0) {
         typedef int (*EnumVer)(uint32_t *);
         extern void *vk_icdGetInstanceProcAddr(void *instance, const char *pName);

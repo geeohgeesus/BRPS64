@@ -1,7 +1,7 @@
 #include "runtime.h"
 #include "ps5host.h"
 
-#ifdef PS5_TARGET
+#if defined(PS5_TARGET) && !defined(SAR_PS5_NO_RADV)
 
 #define VK_NO_PROTOTYPES
 #include "display_surface.h"
