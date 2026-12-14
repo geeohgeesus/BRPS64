@@ -1,10 +1,10 @@
 # BRPS64 credits and licenses
 
-I built BRPS64 on SerenityG4K’s SpaceAnimalsRecomp. I offer my original contributions under GPL-3.0-or-later. SpaceAnimalsRecomp identifies its code as GPL-3.0. GPL version 3 applies to the combined work. Each dependency keeps its license and copyright notices. [GPL text](LICENSE) · [SpaceAnimalsRecomp license and additional permission](https://github.com/SerenityG4K/SpaceAnimalsRecomp#license)
+BRPS64 builds on SerenityG4K’s SpaceAnimalsRecomp. Original BRPS64 contributions are licensed under GPL-3.0-or-later. SpaceAnimalsRecomp identifies its code as GPL-3.0. GPL version 3 applies to the combined work. Each dependency keeps its license and copyright notices. [GPL text](LICENSE) · [SpaceAnimalsRecomp license and additional permission](https://github.com/SerenityG4K/SpaceAnimalsRecomp#license)
 
-## What I added to the PS5 port
+## BRPS64 contributions
 
-I adapted SpaceAnimalsRecomp’s recompiler and runtime and Pit Stop’s compiler interface so you can build and play your backup on the PS5. My work on the port covers selecting and verifying the backup, scheduling compilation, starting the built game, managing graphics memory and frame pacing, and mapping the DualSense. I added the PS5 display controls and infinite wingman health to the game’s native mission menu. The original mission menu, gameplay, game art, and sound come from your backup. I used Grok and OpenAI Codex during development and testing.
+BRPS64 adapts SpaceAnimalsRecomp’s recompiler and runtime and Pit Stop’s compiler interface to build and play a user-supplied backup on PS5. The port adds backup selection and verification, compilation scheduling, game launch, graphics-memory and frame-pacing changes, and DualSense controls. It adds PS5 display controls and infinite wingman health to the game’s native mission menu. The original mission menu, gameplay, game art, and sound come from the player’s backup. Development and testing used Grok and OpenAI Codex.
 
 ## Components in the PS5 build
 
@@ -26,7 +26,7 @@ I adapted SpaceAnimalsRecomp’s recompiler and runtime and Pit Stop’s compile
 
 BRPS64’s CPython port adapts floating-point rounding, terminal detection and the FreeBSD cross-build configuration for the PS5. The console versions of SpaceAnimalsRecomp’s CPU and shader translators adapt module input, C++ output and shader input for the player’s backup. The Pit Stop Clang bridge supplies headers through an in-memory file system.
 
-SpaceAnimalsRecomp’s acknowledgments identify the following contributions to the desktop project I started from. [Pinned upstream credits](https://github.com/SerenityG4K/SpaceAnimalsRecomp/tree/c2b720d306d9d84173713f5d8e90ad5f6e8140f2#credits)
+SpaceAnimalsRecomp credits the following contributors to the upstream desktop project. [Pinned upstream credits](https://github.com/SerenityG4K/SpaceAnimalsRecomp/tree/c2b720d306d9d84173713f5d8e90ad5f6e8140f2#credits)
 
 - SerenityG4K created and maintains SpaceAnimalsRecomp, directed the work, and tested and reviewed it. They credit Anthropic’s Claude through Claude Code for coding, tooling, research, and documentation under their direction. [@SerenityG4K](https://github.com/SerenityG4K)
 - Elenedeath worked on the Linux port, improved shader and loading performance, and added controller support to the launcher. sKuhLight added mouse input to the desktop version. [@Elenedeath](https://github.com/Elenedeath) · [@sKuhLight](https://github.com/sKuhLight)
@@ -35,9 +35,9 @@ SpaceAnimalsRecomp’s acknowledgments identify the following contributions to t
 
 For desktop comparison builds, Capstone decodes AArch64 instructions and the Python LZ4 and Zstandard bindings handle compression. Capstone credits Nguyen Anh Quynh and contributors. python-lz4 credits Steeve Morin, Jonathan Underwood and contributors. Gregory Szorc and contributors maintain python-zstandard. [@aquynh](https://github.com/aquynh) · [Capstone](https://www.capstone-engine.org/) · [@steeve](https://github.com/steeve) · [@jonathanunderwood](https://github.com/jonathanunderwood) · [python-lz4](https://github.com/python-lz4/python-lz4) · [@indygreg’s python-zstandard](https://github.com/indygreg/python-zstandard)
 
-Pit Stop’s full credits cover its Mario Kart runtime, renderer, save tools and design references. I use its compiler and checksum components as listed above. [Pit Stop credits](https://github.com/exploitizm/mkw-pit-stop/tree/e8981af888beb625ccd93f9aa3b579444aff2521#licenses-credits-and-disclaimer)
+Pit Stop’s full credits cover its Mario Kart runtime, renderer, save tools and design references. BRPS64 uses its compiler and checksum components as listed above. [Pit Stop credits](https://github.com/exploitizm/mkw-pit-stop/tree/e8981af888beb625ccd93f9aa3b579444aff2521#licenses-credits-and-disclaimer)
 
-I use ShadowMount to launch the loose title on my PS5. VoidWhisper created the original ShadowMount and Drakmor developed ShadowMountPlus. [@drakmor](https://github.com/drakmor) · [ShadowMountPlus credits](https://github.com/drakmor/ShadowMountPlus#credits)
+BRPS64 requires ShadowMount to register the folder-based title on the Home screen and mount it at launch. VoidWhisper created the original ShadowMount and Drakmor developed ShadowMountPlus. [@drakmor](https://github.com/drakmor) · [ShadowMountPlus credits](https://github.com/drakmor/ShadowMountPlus#credits)
 
 The Earth-orbit background and barrel-roll icon are original images generated for BRPS64. The loading-screen wordmark uses Barlow Semi Condensed by Jeremy Tribby and the Barlow Project authors under the SIL Open Font License 1.1. Pillow and Rudolf Kolbe’s Python bindings for Intel’s ISPC Texture Compressor prepare the images on the developer’s machine. [Barlow font license](licenses/Barlow-OFL.txt) · [Pillow and PIL credits](https://github.com/python-pillow/Pillow/blob/11.3.0/LICENSE) · [Python compressor bindings](https://github.com/K0lb3/ispc_texcomp_py) · [ISPC Texture Compressor](https://github.com/GameTechDev/ISPCTextureCompressor)
 

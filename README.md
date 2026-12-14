@@ -4,9 +4,9 @@
 
 <h1 align="center">BarrelRollPS64 (BRPS64)</h1>
 
-<p align="center">A PS5 recompiler for the Nintendo Switch 2 version of <em>Star Fox</em>.</p>
+<p align="center"><strong>V1.0.0</strong> · A PS5 recompiler for the Nintendo Switch 2 version of <em>Star Fox</em>.</p>
 
-BRPS64 is my PS5 port of SpaceAnimalsRecomp. On the first launch, you select your own decrypted `.nup` backup. Your PS5 verifies it, translates the game code for its CPU, and compiles the graphics shaders for its GPU. It saves the finished build on the console. After that, open the **BRPS64** tile from Home to play.
+BRPS64 brings SpaceAnimalsRecomp to PlayStation 5. On the first launch, select a decrypted `.nup` backup of *Star Fox*. The PS5 verifies the backup, translates the game code for its CPU, and compiles the graphics shaders for its GPU. It saves the finished build on the console. On later launches, the **BRPS64** Home tile starts the game.
 
 <p align="center">
   <a href="https://github.com/geeohgeesus/BRPS64/releases/latest"><strong>Downloads</strong></a> ·
@@ -22,24 +22,26 @@ BRPS64 is my PS5 port of SpaceAnimalsRecomp. On the first launch, you select you
 
 | Requirement | Details |
 | --- | --- |
-| Console | A PS5 that can launch folder-based homebrew. I built and tested the game on a **base PS5 running firmware 13.60** with ShadowMount. |
+| Console | A PS5 that supports folder-based homebrew. The game was built and tested on a **base PS5 running firmware 13.60**. |
+| Required launcher | **ShadowMount** registers the BRPS64 Home tile and mounts the app folder so it can run. [ShadowMountPlus](https://github.com/drakmor/ShadowMountPlus) |
 | Player download | [PPSA96464.zip](https://github.com/geeohgeesus/BRPS64/releases/latest/download/PPSA96464.zip) · [Checksums](https://github.com/geeohgeesus/BRPS64/releases/latest/download/SHA256SUMS.txt) |
 | PS5 Home tile | **BRPS64** · title ID `PPSA96464` |
 | Your game backup | A decrypted `.nup` of *Star Fox* with update **2.0.0** (v131072), game title ID `0400E88025B1A000` |
 | Tested display | 1920 × 1080 with a 60 fps target |
 
-I ship the player and the tools it needs. Your backup supplies the game code, textures, shaders, and music.
+The download contains the BRPS64 player and build tools. The game code, textures, shaders, and music come from the player’s backup.
 
 ## Install and play
 
-**Allow about an hour for the first build on a base PS5.** I measured 56 minutes of active build time across three runs that resumed the same build. The last CPU module took about 45 minutes. Once the build is complete, you can launch the game from the tile without recompiling.
+**Allow about an hour for the first build on a base PS5.** The console logged 56 minutes of active build time across three runs that resumed the same build. The last CPU module took about 45 minutes. Once the build is complete, you can launch the game from the tile without recompiling.
 
-1. Extract **`PPSA96464.zip`**. It contains a `PPSA96464` folder with `eboot.bin` at its root. The release includes `SHA256SUMS.txt` to verify the download.
-2. Put your `.nup` directly beside `eboot.bin`, keeping its filename. Copy the whole `PPSA96464` folder to `/data/homebrew/` on your PS5. If the player is already installed, you can copy just your `.nup` into `/data/homebrew/PPSA96464/`.
-3. Open **BRPS64** from Home. Choose **BRPS64 folder** and select your `.nup`. The **Backup ready** screen shows the detected update, file count and size.
-4. Press **X** to start the build. The progress screen shows the current phase, file and percentage. At **Build complete**, press **X** to start the game.
+1. Make sure **ShadowMount is installed and running** on your PS5. BRPS64 requires it for this folder install and for launching the game from Home.
+2. Extract **`PPSA96464.zip`**. It contains a `PPSA96464` folder with `eboot.bin` at its root. The release includes `SHA256SUMS.txt` to verify the download.
+3. Put your `.nup` directly beside `eboot.bin`, keeping its filename. Copy the whole `PPSA96464` folder to `/data/homebrew/` on your PS5. If the player is already installed, you can copy just your `.nup` into `/data/homebrew/PPSA96464/`.
+4. Open **BRPS64** from Home. Choose **BRPS64 folder** and select your `.nup`. The **Backup ready** screen shows the detected update, file count and size.
+5. Press **X** to start the build. The progress screen shows the current phase, file and percentage. At **Build complete**, press **X** to start the game.
 
-Here’s what it looks like if your file is named `Star Fox.nup`.
+A backup named `Star Fox.nup` would sit beside `eboot.bin` as shown below.
 
 ```text
 /data/homebrew/PPSA96464/
@@ -67,13 +69,13 @@ The player lives in `/data/homebrew/PPSA96464/`. The default build data and sett
 | Setup | Circle | Go back or cancel the current operation |
 | In a mission | Options, then touchpad | Pause and open the game’s native debug menu |
 
-I added PS5 display controls to the mission menu. Under **Arwing Settings**, **Infinite Wingman Health** keeps Slippy, Falco and Peppy at full health.
+The mission menu includes PS5 display controls. Under **Arwing Settings**, **Infinite Wingman Health** keeps Slippy, Falco and Peppy at full health.
 
 ## Performance and known issues
 
-I’m targeting 1080p at 60 fps on my base PS5. A copy built on my console made it through a seven-mission Normal campaign with six mission cheats on. The route was Corneria, Meteo, Fichina, Sector X, Macbeth, Bolse and Venom. All three wingmen finished with full health.
+BRPS64 targets 1080p at 60 fps on a base PS5. A build compiled on the console completed a seven-mission Normal campaign with six mission cheats enabled. The route was Corneria, Meteo, Fichina, Sector X, Macbeth, Bolse and Venom. All three wingmen finished with full health.
 
-| Area | What I’ve seen on my PS5 |
+| Area | Results on the test console |
 | --- | --- |
 | Opening cinematic | The fleet shot from inside the cockpit can drop to about 24 fps. The slowest 360-frame stretch averaged 23.7 and 24.7 fps on two runs. |
 | Corneria terrain and lighting | The first campaign showed black terrain and logged skipped draws for 56 shader variants. A renderer update allowed shader compilation to use available shared memory. A repeat run with the same cheats reached the mission report with zero logged shader skips. |
@@ -87,7 +89,7 @@ I’m targeting 1080p at 60 fps on my base PS5. A copy built on my console made 
 
 ## Report a bug
 
-If BRPS64 crashes, freezes, or stops during setup, tell me what was on screen and what you did just before it happened. Include your PS5 model, firmware, and BRPS64 release if you know them. You can file a report even if the console didn’t write a log. [Report a bug](https://github.com/geeohgeesus/BRPS64/issues/new?template=bug_report.yml) · [Existing reports](https://github.com/geeohgeesus/BRPS64/issues)
+If BRPS64 crashes, freezes, or stops during setup, describe what was on screen and the last action before it happened. Include your PS5 model, firmware, and BRPS64 release if you know them. You can file a report even if the console didn’t write a log. [Report a bug](https://github.com/geeohgeesus/BRPS64/issues/new?template=bug_report.yml) · [Existing reports](https://github.com/geeohgeesus/BRPS64/issues)
 
 To find a log, open `/data/sar-ps5/logs/` with the file manager or FTP client you use for your PS5.
 
@@ -98,7 +100,7 @@ Drop the file into **Crash or session log** on the issue form, or paste the rele
 
 ## Building from source
 
-If you want to build the player itself, I’ve put my Linux and WSL instructions in the developer guide. The command below produces the same `PPSA96464/` layout as the download. [Developer build guide](BUILD-ON-WSL.md)
+The developer guide covers building the player on Linux or WSL. The shell build produces the `PPSA96464/` folder used in the release. [Developer build guide](BUILD-ON-WSL.md)
 
 ```sh
 python3 -m builder build --shell --out out/runtime-only
@@ -118,24 +120,24 @@ python3 -m builder build --nup /path/to/your-backup.nup --lift --shaders --out o
 
 ## Credits and license
 
-My part was getting a backup to build and play on the PS5 itself. I put together the backup picker, on-console build and resume flow, DualSense controls and prompts, graphics-memory and frame-pacing changes, mission-menu additions, and BRPS64 artwork. The underlying game recompiler, compiler tools, and PS5 platform came from the people below.
+BRPS64 adds the on-console backup picker, build and resume workflow, DualSense controls and prompts, graphics-memory and frame-pacing changes, mission-menu additions, and original artwork. The following projects and contributors provide the game recompiler, compiler tools, and PS5 platform.
 
 | Who | What their work made possible |
 | --- | --- |
-| [@SerenityG4K](https://github.com/SerenityG4K) and the SpaceAnimalsRecomp contributors | Created and maintain the *Star Fox* recompiler I ported. BRPS64 uses its AArch64-to-C++ translator, shader translator, Vulkan renderer, audio mixer, and game runtime. [SpaceAnimalsRecomp](https://github.com/SerenityG4K/SpaceAnimalsRecomp/tree/c2b720d306d9d84173713f5d8e90ad5f6e8140f2) |
+| [@SerenityG4K](https://github.com/SerenityG4K) and the SpaceAnimalsRecomp contributors | Created and maintain the *Star Fox* recompiler that BRPS64 builds on. BRPS64 uses its AArch64-to-C++ translator, shader translator, Vulkan renderer, audio mixer, and game runtime. [SpaceAnimalsRecomp](https://github.com/SerenityG4K/SpaceAnimalsRecomp/tree/c2b720d306d9d84173713f5d8e90ad5f6e8140f2) |
 | [@Elenedeath](https://github.com/Elenedeath), [@sKuhLight](https://github.com/sKuhLight), [@razzamatazm](https://github.com/razzamatazm), and [@MagicBeanDev](https://github.com/MagicBeanDev) | On the upstream desktop port, Elenedeath worked on Linux support, shader speed, loading, and launcher controls. sKuhLight added mouse support. razzamatazm built the in-game menu, drawing on MagicBeanDev’s menus. SerenityG4K also credits Anthropic’s Claude Code for work under their direction. [Upstream acknowledgments](https://github.com/SerenityG4K/SpaceAnimalsRecomp/tree/c2b720d306d9d84173713f5d8e90ad5f6e8140f2#credits) |
-| [@exploitizm](https://github.com/exploitizm), the Pit Stop contributors, and Adrià ([@adriadam10](https://github.com/adriadam10)) | I adapted Pit Stop’s in-memory Clang and LLD interfaces to compile and link the game on PS5. Its SHA-256 implementation verifies backup data. Adrià created mkw-recomp and is the copyright holder named in the MIT notice for those sources. [Pit Stop compiler](https://github.com/exploitizm/mkw-pit-stop/tree/e8981af888beb625ccd93f9aa3b579444aff2521/ps5build) · [Checksum code](https://github.com/exploitizm/mkw-pit-stop/blob/e8981af888beb625ccd93f9aa3b579444aff2521/ps5link/sha256.c) · [mkw-recomp](https://github.com/adriadam10/mkw-recomp) |
+| [@exploitizm](https://github.com/exploitizm), the Pit Stop contributors, and Adrià ([@adriadam10](https://github.com/adriadam10)) | BRPS64 adapts Pit Stop’s in-memory Clang and LLD interfaces to compile and link the game on PS5. Its SHA-256 implementation verifies backup data. Adrià created mkw-recomp and is the copyright holder named in the MIT notice for those sources. [Pit Stop compiler](https://github.com/exploitizm/mkw-pit-stop/tree/e8981af888beb625ccd93f9aa3b579444aff2521/ps5build) · [Checksum code](https://github.com/exploitizm/mkw-pit-stop/blob/e8981af888beb625ccd93f9aa3b579444aff2521/ps5link/sha256.c) · [mkw-recomp](https://github.com/adriadam10/mkw-recomp) |
 | [@Cloudiny](https://github.com/Cloudiny) | Packaged the PS5 build kit published with the Donkey Kong Bananza port. BRPS64 uses its cross-compiler, startup code, C runtime, and Radeon Vulkan driver. [PS5 kit release](https://github.com/Cloudiny/dkb-ps5-recomp/releases/tag/ps5-kit-v1) |
 | [@mihawk-99](https://github.com/mihawk-99), BlackBearReloaded, and the Mesa contributors | Mihawk’s PS5 Vulkan platform and PS5 Mesa port supply the graphics stack. Mesa’s RADV driver runs the renderer on the PS5 GPU. BlackBearReloaded wrote the original native-app boilerplate the platform builds on. [PS5 Vulkan credits](https://github.com/mihawk-99/PS5_Vulkan/blob/7f492b4c6f67a4e8c8c67a4272cfeef22abea9cc/NOTICE.md) · [PS5 Mesa](https://github.com/mihawk-99/PS5_Mesa) |
 | John Törnblom ([@john-tornblom](https://github.com/john-tornblom)) and [@ps5-payload-dev](https://github.com/ps5-payload-dev) | The public PS5 SDK and PacBrew tools underpin the kit. The build uses Mihawk’s SDK fork for the PS5 platform layer. [PS5 SDK](https://github.com/ps5-payload-dev/sdk) · [PacBrew](https://github.com/ps5-payload-dev/pacbrew-repo) · [SDK fork](https://github.com/mihawk-99/PS5_PayloadSDK) |
-| VoidWhisper and [@drakmor](https://github.com/drakmor) | VoidWhisper created ShadowMount. Drakmor developed ShadowMountPlus. The folder-based launcher lets me start BRPS64 from the PS5 Home screen. [ShadowMountPlus credits](https://github.com/drakmor/ShadowMountPlus#credits) |
+| VoidWhisper and [@drakmor](https://github.com/drakmor) | VoidWhisper created ShadowMount. Drakmor developed ShadowMountPlus. The launcher registers BRPS64 on the PS5 Home screen and mounts its folder at launch. [ShadowMountPlus credits](https://github.com/drakmor/ShadowMountPlus#credits) |
 
 **Libraries and artwork**
 
 - The LLVM contributors provide Clang and LLD, the C/C++ runtime, and unwinding support. The Python Software Foundation and CPython contributors provide the embedded interpreter that runs the translators. Khronos supplies glslang for compiling translated shaders to SPIR-V and the Vulkan headers used by the renderer. [LLVM](https://github.com/llvm/llvm-project) · [CPython](https://github.com/python/cpython) · [glslang](https://github.com/KhronosGroup/glslang) · [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers)
 - Oliver Kowalke’s Boost.Context assembly switches tasks in the PS5 scheduler. The Zstandard team’s decompressor reads compressed entries from your backup. [@olk](https://github.com/olk) · [Boost.Context](https://github.com/boostorg/context/tree/boost-1.88.0) · [Zstandard](https://github.com/facebook/zstd)
-- Jeremy Tribby and the Barlow authors designed the typeface I used on the loading screen. Pillow, Intel’s ISPC Texture Compressor, and Rudolf Kolbe’s Python bindings prepare the BRPS64 artwork for the console. [@jpt](https://github.com/jpt) · [Barlow](https://github.com/jpt/barlow) · [Pillow](https://github.com/python-pillow/Pillow) · [Intel’s compressor](https://github.com/GameTechDev/ISPCTextureCompressor) · [@K0lb3’s bindings](https://github.com/K0lb3/ispc_texcomp_py)
+- Jeremy Tribby and the Barlow authors designed the typeface used on the BRPS64 loading screen. Pillow, Intel’s ISPC Texture Compressor, and Rudolf Kolbe’s Python bindings prepare the BRPS64 artwork for the console. [@jpt](https://github.com/jpt) · [Barlow](https://github.com/jpt/barlow) · [Pillow](https://github.com/python-pillow/Pillow) · [Intel’s compressor](https://github.com/GameTechDev/ISPCTextureCompressor) · [@K0lb3’s bindings](https://github.com/K0lb3/ispc_texcomp_py)
 
-The full credits list the smaller components too, including the allocator, FreeBSD headers, hashing routines, Unicode data, and desktop build tools. I include those notices and license texts with the player in `PPSA96464/legal/`. GPL version 3 applies to the combined work. [Full credits](NOTICE.md) · [Project license](LICENSE)
+The full credits list the smaller components too, including the allocator, FreeBSD headers, hashing routines, Unicode data, and desktop build tools. The player includes those notices and license texts in `PPSA96464/legal/`. GPL version 3 applies to the combined work. [Full credits](NOTICE.md) · [Project license](LICENSE)
 
-*Star Fox* belongs to Nintendo. PlayStation, PS5 and DualSense are trademarks of Sony Interactive Entertainment. BRPS64 is my independent community project.
+*Star Fox* belongs to Nintendo. PlayStation, PS5 and DualSense are trademarks of Sony Interactive Entertainment. BRPS64 is an independent community project.

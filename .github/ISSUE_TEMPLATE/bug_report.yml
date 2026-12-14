@@ -6,8 +6,8 @@ body:
     id: what-happened
     attributes:
       label: What happened?
-      description: Tell me the mission, cutscene, menu, or build step, what you expected, and what you saw instead.
-      placeholder: For example, the picture froze after a cutscene but I could still return to the PS5 Home screen.
+      description: Describe the mission, cutscene, menu, or build step, the expected result, and what happened.
+      placeholder: For example, the picture froze after a cutscene, and the PS5 Home screen still opened.
     validations:
       required: true
   - type: input
@@ -15,11 +15,11 @@ body:
     attributes:
       label: PS5 model, firmware, and BRPS64 release
       description: Include whichever details you know. The release tag is on the BRPS64 download page.
-      placeholder: "For example, base PS5, firmware 13.60, review-2026-12-14"
+      placeholder: "For example, base PS5, firmware 13.60, BRPS64 V1.0.0"
   - type: textarea
     id: reproduce
     attributes:
-      label: How can I reproduce it?
+      label: Steps to reproduce
       description: List the steps and how often it happens. Include any relevant display settings or mission cheats. For a setup issue, mention where you kept the backup.
   - type: textarea
     id: logs
