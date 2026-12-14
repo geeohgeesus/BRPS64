@@ -64,7 +64,14 @@ python -m unittest discover -s tests -v
 python -m builder build --shell --out out/runtime-only
 ```
 
-The app files are in `out/runtime-only/PPSA99255/`. This title folder contains the player executable, its C runtime, Home artwork, title metadata, diagnostic symbols and `legal/`. Installed on the PS5, the player selects a backup, verifies it, compiles the game and keeps the result in the player’s data directory.
+The app files are in `out/runtime-only/PPSA96464/`. This title folder contains the player executable, its C runtime, Home artwork, title metadata, diagnostic symbols and `legal/`. Package that folder from its parent directory so the download name and the top-level folder both match the PS5 title ID.
+
+```sh
+cd out/runtime-only
+python3 -m zipfile -c PPSA96464.zip PPSA96464
+```
+
+Installed on the PS5, the player selects a backup, verifies it, compiles the game and keeps the result in the player’s data directory.
 
 ## Desktop comparison build
 

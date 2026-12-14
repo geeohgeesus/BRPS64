@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,6 +20,8 @@ class FtpTests(unittest.TestCase):
 
     def test_deploy_uses_cwd_mlsd_and_skips_saves(self) -> None:
         title = load_title()
+        metadata = json.dumps({"titleId": title["title_id"]}).encode("utf-8")
+        install_root = f"/data/homebrew/{title['title_id']}"
         server = FakeFtp()
         self.addCleanup(server.close)
         server.files["/data/sar-ps5/saves/keep.dat"] = b"save-me"
@@ -31,7 +34,7 @@ class FtpTests(unittest.TestCase):
             (title_dir / "sce_sys").mkdir(parents=True)
             (title_dir / "eboot.bin").write_bytes(b"EBOOT")
             (title_dir / "sce_module" / "libc.prx").write_bytes(b"LIBC")
-            (title_dir / "sce_sys" / "param.json").write_text('{"titleId":"PPSA99255"}')
+            (title_dir / "sce_sys" / "param.json").write_bytes(metadata)
             (title_dir / "sce_sys" / "icon0.png").write_bytes(b"PNG")
             (title_dir / title["marker_name"]).write_text("/data/sar-ps5\n")
             (data_dir / "saves").mkdir(parents=True)
@@ -62,8 +65,8 @@ class FtpTests(unittest.TestCase):
         self.assertIn("CWD", server.verbs)
         self.assertIn("MLSD", server.verbs)
         self.assertNotIn("KILL", server.verbs)
-        self.assertEqual(server.files["/data/homebrew/PPSA99255/eboot.bin"], b"EBOOT")
-        self.assertEqual(server.files["/data/homebrew/PPSA99255/sce_sys/param.json"], b'{"titleId":"PPSA99255"}')
+        self.assertEqual(server.files[f"{install_root}/eboot.bin"], b"EBOOT")
+        self.assertEqual(server.files[f"{install_root}/sce_sys/param.json"], metadata)
         self.assertEqual(server.files["/data/sar-ps5/game/exefs/main"], b"NSO")
         self.assertEqual(server.files["/data/sar-ps5/saves/keep.dat"], b"save-me")
         self.assertNotIn("/data/sar-ps5/saves/local.dat", server.files)

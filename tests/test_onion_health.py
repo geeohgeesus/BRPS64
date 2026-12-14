@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from builder.onion_health import MARKER, health_flag_offset, publish_health_profile
-from builder.title import ROOT
+from builder.title import ROOT, load_title
 
 
 def title_elf(extra_marker=False, relro=False):
@@ -32,10 +32,11 @@ class OnionHealthTests(unittest.TestCase):
             root = Path(tmp)
             elf = root / "title.elf"
             elf.write_bytes(title_elf())
-            param = {"titleId": "PPSA99255", "contentVersion": "01.000.000",
-                     "localizedParameters": {"en-US": {"titleName": "Barrel Roll"}}}
+            title = load_title()
+            param = {"titleId": title["title_id"], "contentVersion": "01.000.000",
+                     "localizedParameters": {"en-US": {"titleName": title["title_name"]}}}
             path = publish_health_profile(elf, param, root)
-            self.assertEqual(path.name, "PPSA99255_01.000.000.json")
+            self.assertEqual(path.name, f"{title['title_id']}_01.000.000.json")
             mods = json.loads(path.read_text())["mods"]
             self.assertEqual(len(mods), 14)
             self.assertEqual([int(m["memory"][0]["offset"], 16) for m in mods], [0x2020, *range(0x2013, 0x2020)])
