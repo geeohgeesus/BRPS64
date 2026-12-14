@@ -7,10 +7,11 @@
 <p align="center">Build and play your own <em>Star Fox</em> backup on your PS5.</p>
 
 <p align="center">
-  <a href="https://github.com/geeohgeesus/BRPS64/releases"><strong>Downloads</strong></a> ·
+  <a href="https://github.com/geeohgeesus/BRPS64/releases/latest"><strong>Downloads</strong></a> ·
   <a href="#install-and-play">Install and play</a> ·
   <a href="#controls">Controls</a> ·
   <a href="#performance-and-known-issues">Performance</a> ·
+  <a href="#untested">Untested</a> ·
   <a href="#credits-and-license">Credits</a>
 </p>
 
@@ -21,7 +22,7 @@ I wanted to put my backup next to the app, pick it up from the PS5 Home screen, 
 | Requirement | Details |
 | --- | --- |
 | Console | A PS5 that can launch folder-based homebrew. Tested on a base PS5 with ShadowMount. |
-| Player download | `PPSA96464.zip` from the [releases page](https://github.com/geeohgeesus/BRPS64/releases) |
+| Player download | [PPSA96464.zip](https://github.com/geeohgeesus/BRPS64/releases/latest/download/PPSA96464.zip) · [Checksums](https://github.com/geeohgeesus/BRPS64/releases/latest/download/SHA256SUMS.txt) |
 | PS5 Home tile | **BRPS64** · title ID `PPSA96464` |
 | Your game backup | A decrypted `.nup` of *Star Fox* with update **2.0.0** (v131072), game title ID `0400E88025B1A000` |
 | Tested display | 1920 × 1080 with a 60 fps target |
@@ -29,6 +30,8 @@ I wanted to put my backup next to the app, pick it up from the PS5 Home screen, 
 I ship the player and the tools it needs. Your backup supplies the game code, textures, shaders, and music.
 
 ## Install and play
+
+**Allow about an hour for the first build on a base PS5.** I measured 56 minutes of active build time across three runs that resumed the same build. The last CPU module took about 45 minutes. Once the build is complete, you can launch the game from the tile without recompiling.
 
 1. Extract **`PPSA96464.zip`**. It contains a `PPSA96464` folder with `eboot.bin` at its root. The release includes `SHA256SUMS.txt` to verify the download.
 2. Put your `.nup` directly beside `eboot.bin`, keeping its filename. Copy the whole `PPSA96464` folder to `/data/homebrew/` on your PS5. If the player is already installed, you can copy just your `.nup` into `/data/homebrew/PPSA96464/`.
@@ -74,6 +77,12 @@ I’m targeting 1080p at 60 fps on my base PS5. A copy built on my console made 
 | Opening cinematic | The fleet shot from inside the cockpit can drop to about 24 fps. The slowest 360-frame stretch averaged 23.7 and 24.7 fps on two runs. |
 | Corneria terrain and lighting | The first campaign showed black terrain and logged skipped draws for 56 shader variants. A renderer update allowed shader compilation to use available shared memory. A repeat run with the same cheats reached the mission report with zero logged shader skips. |
 | Texture loading | Some visible textures still waited for memory on the repeat run. The updated renderer has been tested through Corneria. The other six missions were tested in the earlier full campaign. |
+
+## Untested
+
+- **Split-screen on one PS5.** Untested. BRPS64 reads one DualSense and has no second-player controller input.
+- **Local play between PS5s.** Untested and not implemented.
+- **Online multiplayer.** Untested.
 
 ## Building from source
 
