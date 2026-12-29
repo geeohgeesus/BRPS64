@@ -21,16 +21,20 @@ BRPS64 brings SpaceAnimalsRecomp to PlayStation 5. After the first language sele
 
 ## What's new in 1.1.0
 
-- **Local campaign co-op** lets two players share one ship on one PS5. Switch between pilot and gunner with a tilt or **L3 + R3**.
+- **Local campaign co-op** lets two players share one ship on one PS5. [Swap pilot and gunner roles](#campaign-co-op-on-one-ps5) by tilting both controllers or pressing **L3 + R3**.
 - **16 language options** include regional variants. Choose one at first launch or follow the PS5 system language.
-- **Gameplay fixes** address slow motion during heavy collisions, including the boulder sequence on Macbeth. BRPS64 also prepares more shaders ahead of time to reduce stutter.
+- **Gameplay fixes** address slow motion during heavy collisions, including the boulder sequence on Macbeth. The base PS5 averaged **59.8 FPS** during the [Macbeth gameplay test](#performance-and-known-issues).
 - **Automatic setup** finds the game and update by their contents. Setup saves progress during long CPU builds and reuses verified work after an interruption.
+
+**Online is not yet working.** The option remains visible in the play mode menu. Selecting it does nothing.
+
+[Full 1.1.0 release notes](https://github.com/geeohgeesus/BRPS64/releases/tag/v1.1.0)
 
 ## What you need
 
 | Requirement | Details |
 | --- | --- |
-| Console | A PS5 that supports folder-based homebrew. Development testing included a **base PS5 on 13.60** and **PS5 Pro on 14.42**. |
+| Console | A PS5 that supports folder-based homebrew. The base PS5 used for testing ran firmware **13.60**. |
 | Required launcher | **ShadowMount** registers the BRPS64 Home tile and mounts the app folder so it can run. [ShadowMountPlus](https://github.com/drakmor/ShadowMountPlus) |
 | Player download | Open the [latest release](https://github.com/geeohgeesus/BRPS64/releases/latest) and get `PPSA96464.zip` from **Assets**. The checksum is in `SHA256SUMS.txt`. |
 | PS5 Home tile | **BRPS64** · title ID `PPSA96464` |
@@ -80,22 +84,27 @@ On first launch after an update, BRPS64 renames the old `/data/sar-ps5/` folder 
 
 ### Game language
 
-Choose **Follow PS5** or a language at first launch. To change it later, open **Settings → Gameplay → Language (next launch)** and restart BRPS64.
+Version 1.1.0 adds a language picker. It appears the first time you launch the game after a fresh install or an update from 1.0.0. Use the **D-pad** to choose **Follow PS5** or a specific language, then press **X** to save. To change it later, open **Settings → Gameplay → Language (next launch)** and restart BRPS64.
 
 Available choices are Japanese, English (US or UK), French (France or Canada), German, Italian, Spanish (Spain or Latin America), Dutch, Portuguese (Portugal or Brazil), Russian, Korean, and Chinese (Simplified or Traditional).
 
 ### Campaign co-op on one PS5
 
-Sign each DualSense into a different local PS5 user. Start BRPS64 with the first controller. Choose **Campaign → Co-op: Local** and press **X** on the controls page. BRPS64 pairs the two controllers automatically. Both players share one ship and one screen.
+Version 1.1.0 adds two-controller campaign co-op. Both players share one ship and one screen.
+
+1. Sign each DualSense into a different local PS5 user.
+2. Start BRPS64 with the first controller. Choose **Campaign → Co-op: Local**.
+3. Press **X** on the controls page. BRPS64 pairs the controllers automatically.
 
 | Role | Starting controller | Controls |
 | --- | --- | --- |
-| Pilot | P1 | Steer with the left stick. Hold the controller flat. |
-| Gunner | P2 | Aim with the right stick and fire with R2. Hold the controller upright. |
+| Pilot | P1 | Hold the controller flat with the buttons facing up. Steer with the left stick. |
+| Gunner | P2 | Hold the controller upright with the buttons facing you. Aim with the right stick and fire with R2. |
 
-To trade roles, raise the pilot's controller upright and lower the gunner's controller flat. Hold those positions for about a third of a second. Holding both controllers the same way keeps the current roles. You can also click **L3 + R3** together on either controller to swap.
+#### Swap roles during a mission
 
-**Online** remains visible in the play mode menu. Selecting it has no effect in 1.1.0.
+- **Tilt together.** The pilot tips their controller upright so the buttons face them. At the same time, the gunner lowers theirs flat so the buttons face up. Hold for about a third of a second. The player holding the flat controller now pilots. Holding both controllers the same way keeps the current roles.
+- **Use the sticks.** Either player can click both sticks (**L3 + R3**) at the same time on their own controller. Release both before pressing again to swap back.
 
 ## Debug menu
 
@@ -122,15 +131,15 @@ The four display controls are at the bottom of the first debug screen.
 
 ## Performance and known issues
 
-BRPS64 targets 1080p at 60 fps on a base PS5. A build compiled on the console completed a seven-mission Normal campaign with six mission cheats enabled. The route was Corneria, Meteo, Fichina, Sector X, Macbeth, Bolse and Venom. All three wingmen finished with full health.
+| Console | Gameplay test | Display | Average FPS |
+| --- | --- | --- | ---: |
+| Base PS5 · 13.60 | Macbeth after the collision physics update | 1080p | **59.8** |
 
-| Area | Results on the test console |
-| --- | --- |
-| Opening cinematic | The fleet shot from inside the cockpit can drop to about 24 fps. The slowest 360-frame stretch averaged 23.7 and 24.7 fps on two runs. |
-| Corneria terrain and lighting | The first campaign showed black terrain and logged skipped draws for 56 shader variants. A renderer update allowed shader compilation to use available shared memory. A repeat run with the same cheats reached the mission report with zero logged shader skips. |
-| Texture loading | Some visible textures still waited for memory on the repeat run. The updated renderer has been tested through Corneria. The other six missions were tested in the earlier full campaign. |
+The 1.1.0 development test recorded **23,280 frames in 389.45 seconds** of active vehicle gameplay. This average covers Macbeth only. Menus and loading screens are excluded.
 
-Campaign co-op uses a shared screen. Split-screen battles on one PS5 remain untested.
+Macbeth could run in slow motion as the train dropped boulders, even when the FPS counter stayed high. The physics update reduces the time spent calculating collisions. The renderer also prepares costly shaders earlier and keeps lower-resolution textures visible while full-resolution textures load.
+
+Earlier testing completed a seven-mission Normal campaign. Cinematics can still dip below the frame target, and some textures may take time to sharpen. Campaign co-op uses a shared screen. Split-screen battles remain untested.
 
 ## Report a bug
 
