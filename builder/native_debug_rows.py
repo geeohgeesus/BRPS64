@@ -1,4 +1,4 @@
-"""Build the mission debug rows from the user's 2.0.0 game assets."""
+"""Build the mission debug rows from the user's 1.2.0 game assets."""
 import copy
 import ctypes
 import ctypes.util
@@ -162,7 +162,7 @@ def write_overlay(archive: Path, destination: Path):
     with archive.open("rb") as src:
         magic, count, string_size = struct.unpack("<4sII", src.read(12))
         if magic != b"VZIP" or count > 1000000 or string_size > 32 * 1024 * 1024:
-            raise ValueError("Expected the 2.0.0 VZIP asset table")
+            raise ValueError("Expected the 1.2.0 VZIP asset table")
         table = src.read(TABLE.size * count)
         strings = src.read(string_size)
         by_name = {}

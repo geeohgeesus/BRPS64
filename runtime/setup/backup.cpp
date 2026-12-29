@@ -159,7 +159,7 @@ bool read_index(const std::string &path, uint64_t title, uint32_t update, Candid
     if (!right_title)
         return fail(error, "This backup is for a different game");
     if (parts.empty())
-        return fail(error, "This game needs update 2.0.0");
+        return fail(error, "This game needs update 1.2.0");
     result.updated = right_update;
     std::stable_sort(parts.begin(), parts.end(), [](const uint8_t *a, const uint8_t *b) {
         if (u32(a + 24) != u32(b + 24))
@@ -211,7 +211,7 @@ bool assemble(Candidate &game, Candidate *patch, Backup &out, std::string &error
         game.updated = true;
     }
     if (!game.updated)
-        return fail(error, "This game needs update 2.0.0");
+        return fail(error, "This game needs update 1.2.0");
     if (!complete(game))
         return fail(error, "The backup is missing game code or data");
     for (auto &item : game.files) {
@@ -262,7 +262,7 @@ bool discover(const std::string &directory, uint64_t title, uint32_t update, Bac
             if (item.recognized && item.matches) issue = why;
             continue;
         }
-        // A self-contained game always wins, including a premerged 2.0.0 dump.
+        // A self-contained game always wins, including a premerged 1.2.0 dump.
         if (item.base && complete(item)) return assemble(item, nullptr, out, error);
         if (item.base && (!base.base || item.version > base.version)) base = std::move(item);
         else if (!item.base && item.updated && (!patch.updated || (!complete(patch) && complete(item))))

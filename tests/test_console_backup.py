@@ -112,7 +112,7 @@ class ConsoleBackupTest(unittest.TestCase):
                 base_files = [("exefs/main", b"old", False), ("romfs/data.zip", b"original", False),
                               ("romfs/kept", b"old setting", True)]
                 game.write_bytes(build_nup([dict(title_id=self.title, version=0, kind=0, files=base_files)]))
-                self.assertIn("2.0.0", self.run_probe("scan-inspect").stdout)
+                self.assertIn("1.2.0", self.run_probe("scan-inspect").stdout)
                 patch_files = [("exefs/main", b"new code", True)]
                 if patch_assets:
                     patch_files.append(("romfs/data.zip", b"updated", False))
@@ -169,7 +169,7 @@ class ConsoleBackupTest(unittest.TestCase):
         self.assertEqual((output / "exefs/main").stat().st_mtime_ns, mtime)
 
     def test_refuses_wrong_title_and_version(self):
-        for title, version, expected in [(self.title+1, self.update, "different game"), (self.title, 0, "2.0.0")]:
+        for title, version, expected in [(self.title+1, self.update, "different game"), (self.title, 0, "1.2.0")]:
             self.nup.write_bytes(build_nup([dict(title_id=title, version=version, kind=0,
                                                 files=[("romfs/data.zip", b"game", False)])]))
             result = self.run_probe("inspect")

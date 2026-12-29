@@ -21,7 +21,7 @@ from builder.upstream import (
 
 def plan_steps(lift: bool, shaders: bool) -> list[str]:
     steps = [
-        "identify the .nup (title id and update 2.0.0; .xci is rejected, nothing is decrypted)",
+        f"identify the .nup (title id and update {load_title()['game_version_name']}; .xci is rejected, nothing is decrypted)",
         "extract exefs and romfs into the data folder (a file whose SHA-256 already matches is skipped)",
     ]
     if lift or shaders:

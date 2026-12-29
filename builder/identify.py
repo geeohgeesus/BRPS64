@@ -33,7 +33,7 @@ def identify_dump(path: str | Path, title: dict | None = None) -> DumpReport:
     if path.suffix.lower() == ".xci" or _looks_like_xci(head):
         raise DumpError(
             "This is a game-card image (.xci). The builder does not decrypt cards. "
-            "Point it at the decrypted .nup of update 2.0.0, the same file "
+            f"Point it at the decrypted .nup of update {title['game_version_name']}, the same file "
             "SpaceAnimalsRecomp accepts."
         )
     if head[:4] != b"NUP\x01":

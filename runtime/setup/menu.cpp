@@ -80,7 +80,7 @@ void start_scan() {
     screen = Screen::Detect;
     upgrading = input_error = build_cancelled = false;
     phase = "Checking the BRPS64 folder";
-    current_file = "Looking for the game and update 2.0.0";
+    current_file = "Looking for the game and update 1.2.0";
     step = 0;
     percentage = -1;
 }
@@ -191,7 +191,7 @@ bool finish_build() {
 }
 
 void run() {
-    phase = "Update 2.0.0  /  " + std::to_string(selected.files.size()) + " files";
+    phase = "Update 1.2.0  /  " + std::to_string(selected.files.size()) + " files";
     active_module.clear();
     build_cancelled = false;
     cancel_hold = {};
@@ -234,14 +234,14 @@ void run() {
 }
 
 void scan_and_build() {
-    host_log_sync("setup", "Scanning the BRPS64 folder for the game and update 2.0.0");
+    host_log_sync("setup", "Scanning the BRPS64 folder for the game and update 1.2.0");
     if (!discover(app_folder, SAR_INPUT_TITLE, SAR_INPUT_VERSION, selected, message)) {
         input_error = true;
         screen = Screen::Error;
         host_log_sync("setup", "Scan stopped: %s", message.c_str());
         return;
     }
-    host_log_sync("setup", "Game and update 2.0.0 found in %s. Starting build: %zu files, index %s",
+    host_log_sync("setup", "Game and update 1.2.0 found in %s. Starting build: %zu files, index %s",
                   selected.inputs[1].path.empty() ? "one NUP" : "two NUPs",
                   selected.files.size(), selected.fingerprint.c_str());
     run();

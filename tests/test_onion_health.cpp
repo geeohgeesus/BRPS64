@@ -163,7 +163,7 @@ int main() {
     wanted=bit(BarrelTwinLaser);tick(c);assert(laser_equipped==1);
 
     // Exercise each registered campaign vehicle and verify its own pickup is used.
-    // Offsets from the 2.0.0 vehicle_state definition, independent of the implementation.
+    // Offsets from the 1.2.0 vehicle_state definition, independent of the implementation.
     float& heat = *host<float>(vehicle_addr + 160);
     auto& cooldown = *host<uint8_t>(vehicle_addr + 211);
     auto& tutorial = *host<uint8_t>(vehicle_addr + 210);

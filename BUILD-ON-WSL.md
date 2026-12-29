@@ -75,7 +75,9 @@ Installed on the PS5, the player selects a backup, verifies it, compiles the gam
 
 ## Desktop comparison build
 
-Developers can also build from their own decrypted `.nup` on Linux to compare translation results. The supported backup is update 2.0.0, version 131072, title ID `0400E88025B1A000`. This path requires space for game content, generated C++ objects and shaders. Keep its output private and separate from the distributable title folder.
+Developers can also build from their own decrypted `.nup` on Linux to compare translation results. The supported backup includes Star Fox update **1.2.0** (`v131072`), title ID `0400E88025B1A000`. This path requires space for game content, generated C++ objects and shaders. Keep its output private and separate from the distributable title folder.
+
+The pinned upstream hooks file uses an older label for this same update. Its exact bytes are part of the CPU build cache key.
 
 ```sh
 python -m builder identify /path/to/your-backup.nup

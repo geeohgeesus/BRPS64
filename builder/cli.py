@@ -116,7 +116,7 @@ def main(argv: list[str] | None = None) -> int:
 
     build = sub.add_parser("build", help="build the loose PS5 folders")
     build.add_argument("--shell", action="store_true", help="runtime only, no game dump")
-    build.add_argument("--nup", help="decrypted .nup of update 2.0.0")
+    build.add_argument("--nup", help=f"decrypted .nup of update {load_title()['game_version_name']}")
     build.add_argument("--out", default="out")
     build.add_argument("--sdk")
     build.add_argument("--no-radv", action="store_true", help="do not link Mesa RADV")

@@ -549,7 +549,7 @@ static int svc_am(IpcCall *c) {
             break;
         }
         case 23: {
-            char v[16] = "2.0.0";
+            char v[16] = "1.2.0";
             push(c, v, 16);
             c->ok = 1;
             break;

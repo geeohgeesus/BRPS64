@@ -1,4 +1,4 @@
-// Adapter for the original mission pause screen in the supported 2.0.0 game.
+// Adapter for the original mission pause screen in the supported 1.2.0 game.
 #include "cpu.h"
 #include <cstdint>
 #include <cstring>

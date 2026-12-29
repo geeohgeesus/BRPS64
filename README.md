@@ -38,18 +38,20 @@ BRPS64 brings SpaceAnimalsRecomp to PlayStation 5. After the first language sele
 | Required launcher | **ShadowMount** registers the BRPS64 Home tile and mounts the app folder so it can run. [ShadowMountPlus](https://github.com/drakmor/ShadowMountPlus) |
 | Player download | Open the [latest release](https://github.com/geeohgeesus/BRPS64/releases/latest) and get `PPSA96464.zip` from **Assets**. The checksum is in `SHA256SUMS.txt`. |
 | PS5 Home tile | **BRPS64** · title ID `PPSA96464` |
-| Your game backup | A decrypted `.nup` of *Star Fox* with update **2.0.0** (v131072), game title ID `0400E88025B1A000` |
+| Your game backup | A decrypted `.nup` of *Star Fox* with update **[1.2.0](https://en-americas-support.nintendo.com/app/answers/detail/p/1095/c/950/a_id/71644)** (`v131072`), game title ID `0400E88025B1A000` |
 | Tested display | 1920 × 1080 with a 60 fps target |
 
 The download contains the BRPS64 player and build tools. The game code, textures, shaders, and music come from the player’s backup.
 
 ## Install and play
 
+**Version note.** Some BRPS64 builds display **2.0.0** during setup. That label refers to *Star Fox* **1.2.0** (`v131072`). If your backup already includes this update, you can keep using it.
+
 **Updating from 1.0.0?** Close BRPS64 and merge the new `PPSA96464` folder into the existing one. Leave your game files and saves in place. Choose a language at the first prompt and let BRPS64 finish updating the saved build.
 
 1. Make sure **ShadowMount is installed and running** on your PS5. BRPS64 requires it for this folder install and for launching the game from Home.
 2. Extract **`PPSA96464.zip`**. It contains a `PPSA96464` folder with `eboot.bin` at its root. The release includes `SHA256SUMS.txt` to verify the download.
-3. Put your game and update **2.0.0** beside `eboot.bin` in `/data/homebrew/PPSA96464/`. A combined `.nup` or separate game and update NUPs work. Filenames can stay as they are.
+3. Put your game and update **1.2.0** beside `eboot.bin` in `/data/homebrew/PPSA96464/`. A combined `.nup` or separate game and update NUPs work. Filenames can stay as they are.
 4. Launch **BRPS64**. Choose a language if prompted. The player scans the folder, verifies the files and builds automatically. Once the build finishes, the game starts.
 
 A backup named `Star Fox.nup` would sit beside `eboot.bin` as shown below.

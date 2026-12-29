@@ -1,4 +1,4 @@
-// These are native script entry points in Barrel Roll's supported 2.0.0 lift.
+// These are native script entry points in Barrel Roll's supported 1.2.0 lift.
 // The game owns variable registration, entity selection, inventory, and scoring.
 #include "cpu.h"
 #include "cheats.h"

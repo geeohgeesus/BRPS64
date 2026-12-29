@@ -78,7 +78,7 @@ void append_registration(uint64_t address, RecompFn fn) {
     implementations.push_back(fn);
 }
 
-// The supported 2.0.0 title dispatches the simulation scheduler, its queued
+// The supported 1.2.0 title dispatches the simulation scheduler, its queued
 // job, the two child jobs and the output job indirectly. Time their normal
 // returns using the existing host dispatch table. No guest data is modified.
 struct SimulationProbe {

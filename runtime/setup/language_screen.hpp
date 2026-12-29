@@ -160,7 +160,7 @@ public:
             text(reason, 119, 277, gold);
         }
         if (title == Files) {
-            text("Put the game and update 2.0.0 in", 119, 394, paper);
+            text("Put the game and update 1.2.0 in", 119, 394, paper);
             text("/data/homebrew/PPSA96464/", 119, 448, 0xff8dd7ff);
             text("Keep the .nup files beside eboot.bin.", 119, 550, pale);
             text("A combined .nup works too.", 119, 602, pale);

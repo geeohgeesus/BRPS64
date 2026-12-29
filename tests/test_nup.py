@@ -65,6 +65,8 @@ class NupTests(unittest.TestCase):
             nup.write_bytes(sample_bytes())
             report = identify_dump(nup, title)
             self.assertEqual(report.versions, [0, 131072])
+            self.assertEqual((title["game_version"], title["game_version_name"]), (131072, "1.2.0"))
+            self.assertIn("update 1.2.0", plan_steps(False, False)[0])
             wrong = Path(tmp) / "other.nup"
             wrong.write_bytes(
                 build_nup(
