@@ -1,6 +1,10 @@
 // Platform bindings for the pinned SpaceAnimalsRecomp graphics frontend (GPL-3.0).
 #include "gfx.h"
 #include "render_extent.h"
+#include "br_frame_clock.h"
+#include "br_draw_work.h"
+#include "br_flight_timing.h"
+#include "br_sim_window.h"
 #include "sar_memory_budget.h"
 #include "debug_menu.h"
 #include "nvn.h"
@@ -28,6 +32,8 @@ int host_ini_int(const char *, int);
 int guest_memory_fixed();
 int guest_range_committed(uint64_t, uint64_t);
 uint64_t guest_commit_budget();
+unsigned barrel_flight_window(uint64_t frame);
+BrFlightTimer *barrel_task_timer();
 uint64_t guest_committed();
 void guest_format_addr(uint64_t, char *, size_t);
 uint64_t sar_guest_export(const char *);
@@ -72,6 +78,102 @@ void append_registration(uint64_t address, RecompFn fn) {
     implementations.push_back(fn);
 }
 
+// The supported 2.0.0 title dispatches the simulation scheduler, its queued
+// job, the two child jobs and the output job indirectly. Time their normal
+// returns using the existing host dispatch table. No guest data is modified.
+struct SimulationProbe {
+    std::mutex lock;
+    br_sim::Timeline timeline;
+    RecompFn original[5]{};
+    bool enabled = false;
+};
+SimulationProbe simulation;
+
+template<br_sim::Part part>
+void timed_job(CPUState *ctx) {
+    BrFlightTimer *timer = barrel_task_timer();
+    const auto begin = br_flight_now();
+    br_flight_begin(timer, begin);
+    simulation.original[static_cast<unsigned>(part)](ctx);
+    const auto end = br_flight_now();
+    uint64_t running = 0, parked = 0;
+    const bool valid = br_flight_end(timer, end, &running, &parked);
+    std::lock_guard<std::mutex> guard(simulation.lock);
+    simulation.timeline.complete(part, {begin, end, valid ? parked : UINT64_MAX});
+}
+
+void install_simulation_probe() {
+    if (!host_ini_int("profile_simulation", 0)) return;
+    using P = br_sim::Part;
+    const uint64_t offsets[] = {0xb545b40, 0xb5468c0, 0xb54b6e0, 0xb54bdc0, 0xb447300};
+    const RecompFn counters[] = {timed_job<P::pass>, timed_job<P::update>,
+                                  timed_job<P::events>, timed_job<P::other>, timed_job<P::output>};
+    uint64_t addresses[5]{};
+    for (unsigned i = 0; i < 5; ++i) {
+        const auto address = sar_main_text_address(offsets[i]);
+        if (!address || std::find(registrations.begin(), registrations.end(), address) != registrations.end()
+            || !(simulation.original[i] = sar_lookup_guest(address))) {
+            host_log("sim", "Stage timers unavailable. Missing or occupied entry %u", i);
+            return;
+        }
+        addresses[i] = address;
+    }
+    for (unsigned i = 0; i < 5; ++i) append_registration(addresses[i], counters[i]);
+    simulation.enabled = true;
+    host_log("sim", "Simulation stage timers enabled");
+}
+
+void simulation_window(uint64_t frame, unsigned vehicles) {
+    if (!simulation.enabled) return;
+    br_sim::Window w;
+    {
+        std::lock_guard<std::mutex> guard(simulation.lock);
+        w = simulation.timeline.take();
+    }
+    if (!frame || (!vehicles && !w.late)) return;
+    const auto &t = w.sum, &p = w.slowest;
+    const double divisor = w.measured ? w.measured * 1e6 : 1.0;
+    host_log("stages", "frame %llu passes %u jobs %u output %u vehicles %u measured %u unmatched %u late %u "
+             "ms between/before/job-unparked/job-parked/after mean %.3f/%.3f/%.3f/%.3f/%.3f "
+             "worst %.3f/%.3f/%.3f/%.3f/%.3f",
+             (unsigned long long)frame, w.passes, w.jobs.count, w.output.count, vehicles, w.measured,
+             w.unmatched, w.late, t.between/divisor, t.before/divisor, t.running/divisor,
+             t.parked/divisor, t.after/divisor, p.between/1e6, p.before/1e6,
+             p.running/1e6, p.parked/1e6, p.after/1e6);
+    if (w.late || w.unmatched) {
+        host_log("stages", "frame %llu overlapping work (count, wall ms, parked ms) "
+                 "event %u %.2f %.2f other %u %.2f %.2f output %u %.2f %.2f",
+                 (unsigned long long)frame, w.events.count, w.events.wall/1e6, w.events.parked/1e6,
+                 w.other.count, w.other.wall/1e6, w.other.parked/1e6,
+                 w.output.count, w.output.wall/1e6, w.output.parked/1e6);
+    }
+}
+
+// Only install a native copy when the original callable was found. Aliased
+// exports are registered once, and the original remains a per-entry fallback.
+RecompFn original_copy[3]{};
+template<unsigned I>
+void mapped_copy(CPUState *ctx) {
+    if (!sar::copy_mapped(ctx->x[0], ctx->x[1], ctx->x[2], guest_range_committed))
+        original_copy[I](ctx);
+}
+void install_copies() {
+    const char *const names[] = {"memmove", "memcpy", "__memcpy_aarch64"};
+    const RecompFn copies[] = {mapped_copy<0>, mapped_copy<1>, mapped_copy<2>};
+    unsigned installed = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        const uint64_t addr = sar_guest_export(names[i]);
+        if (!addr || std::find(registrations.begin(), registrations.end(), addr) != registrations.end())
+            continue;
+        RecompFn fn = sar_lookup_guest(addr);
+        if (!fn || std::find(copies, copies+3, fn) != copies+3) continue;
+        original_copy[i] = fn;
+        append_registration(addr, copies[i]);
+        ++installed;
+    }
+    host_log("game", "Fixed-mapping copy entries %u", installed);
+}
+
 // SpaceAnimalsRecomp also uses an offline implementation of the optional
 // GameChat interface. A zero UID denotes that nobody is in a chat room.
 void offline_game_chat(CPUState *ctx) {
@@ -98,6 +200,9 @@ const Settings& settings() {
         const auto display = barrel_debug_preference();
         s.resolution = display.render_height;
         s.refresh_rate = display.target_fps;
+        // PS5 already presents through FIFO. Texture acquisition still enforces
+        // the selected virtual rate without sleeping again before queue submit.
+        s.frame_pacing = false;
         s.memory_saver = true;
         s.texture_release = false;
         s.zero_page_release = false;
@@ -194,22 +299,28 @@ extern "C" void sar_gpu_texture_presented(uint64_t frame) {
     if (count) intervals[(count - 1) % intervals.size()] =
         std::chrono::duration<double, std::milli>(now - previous).count();
     previous = now;
+    sar::pace_window = {count == 0, count > 0 && count % intervals.size() == 0};
     if (!count) {
+        barrel_flight_window(0);
+        simulation_window(0, 0);
         start = now;
         host_log_sync("gpu", "First submitted game texture presented on frame %llu",
                       (unsigned long long)frame);
     }
     ++count;
-    if (count > 1 && (count - 1) % 120 == 0) {
+    if (sar::pace_window.report) {
         double seconds = std::chrono::duration<double>(now - start).count();
         if (seconds > 0) {
+            const unsigned updates = barrel_flight_window(frame);
+            simulation_window(frame, updates);
             barrel_debug_measured_fps(int(120000.0 / seconds + 0.5));
             auto sorted = intervals;
             std::sort(sorted.begin(), sorted.end());
             const auto late = std::count_if(sorted.begin(), sorted.end(), [](double t) { return t > 33.34; });
             host_log("gpu", "120 guest images presented in %.2f s (%.1f fps), p95 %.1f ms, p99 %.1f ms, "
-                     "max %.1f ms, %u over 33.3 ms", seconds, 120.0 / seconds, sorted[113], sorted[118],
-                     sorted.back(), (unsigned)late);
+                     "max %.1f ms, %u over 33.3 ms, vehicle callbacks %u (%.1f/s), frame %llu",
+                     seconds, 120.0 / seconds, sorted[113], sorted[118], sorted.back(), (unsigned)late,
+                     updates, updates / seconds, (unsigned long long)frame);
         }
         start = now;
     }
@@ -283,7 +394,6 @@ extern "C" int sar_graphics_install() {
                       nvn_impls().size(), bootstrap ? "present" : "missing");
         return 0;
     }
-    const size_t before = rt_registered_count();
     const size_t chat_entries = sar_visit_guest_exports("_ZN2nn4chat", register_offline_game_chat);
     host_log("game", "Using offline GameChat for %zu callable entries", chat_entries);
     gfx_init();
@@ -292,6 +402,9 @@ extern "C" int sar_graphics_install() {
         host_log_sync("fiber", "Game task scheduler entries unavailable");
         return 0;
     }
+    install_copies();
+    install_simulation_probe();
+    const size_t before = rt_registered_count();
     sar_register_gpu(registrations.data(), implementations.data(), registrations.size());
     const bool ok = rt_registered_count() == before + registrations.size();
     host_log_sync("gpu", "Registered %zu graphics implementations, %zu dispatch entries, success %d",

@@ -270,7 +270,7 @@
  std::mutex g_handles_lk;
 -std::unordered_map<uint64_t, std::shared_ptr<std::vector<Op>>> g_handles;
 -std::deque<uint64_t> g_handle_order;
-+sar::CommandHistory<Op> g_handles;
++sar::CommandHistory<Op, static_cast<int>(OpType::FenceSync)> g_handles{6u << 20, &g_handles_lk};
  std::atomic<uint64_t> g_next_handle{0x10000};
  
  // Tampon en cours d'enregistrement (soir du 2026-11-12). Le jeu enregistre ≈ 36 000 commandes par image dans les scènes
@@ -295,7 +295,7 @@
      d.obj = obj, d.gen = gen, d.ops = c.ops.get();
      return d.ops;
  }
-@@ -432,26 +493,22 @@
+@@ -432,26 +493,27 @@
  NVN(nvnCommandBufferGetControlMemoryFree) { R(ctx, 0x10000); }
  NVN(nvnCommandBufferBeginRecording) {
      auto& c = g_cmd[A(0)];
@@ -314,23 +314,29 @@
      c.ops.reset();
      g_rec_gen.fetch_add(1, std::memory_order_release);
      uint64_t h = g_next_handle++;
-     std::lock_guard<std::mutex> lk(g_handles_lk);
+-    std::lock_guard<std::mutex> lk(g_handles_lk);
 -    g_handles[h] = ops;
 -    g_handle_order.push_back(h);
 -    // les handles sont rarement resoumis : on garde les 4096 derniers
 -    while (g_handle_order.size() > 4096) {
 -        g_handles.erase(g_handle_order.front());
 -        g_handle_order.pop_front();
-+    g_handles.record(h, std::move(ops));
++    const auto heap = g_handles.prepare(ops);
++    std::unique_lock<std::mutex> lk(g_handles_lk);
++    g_handles.publish(h, std::move(ops), heap);
 +    if ((h & 2047u) == 0) {
-+        HLOG("nvn", "command lists=%zu, heap=%zu MiB, packed=%zu MiB, restored=%llu, misses=%llu, archive failures=%llu",
-+             g_handles.count(), g_handles.heap_size() >> 20, g_handles.archive_size() >> 20,
-+             (unsigned long long)g_handles.restore_count(), (unsigned long long)g_handles.missed_count(),
-+             (unsigned long long)g_handles.failed_count());
++        const auto count = g_handles.count(), hot = g_handles.heap_size(), cold = g_handles.archive_size();
++        const auto restored = g_handles.restore_count(), missed = g_handles.missed_count();
++        const auto failures = g_handles.failed_count(), bg = g_handles.background_count();
++        const auto fg = g_handles.foreground_count();
++        lk.unlock();
++        HLOG("nvn", "command lists=%zu, heap=%zu MiB, packed=%zu MiB, restored=%llu, misses=%llu, archive failures=%llu, background=%llu, inline=%llu",
++             count, hot >> 20, cold >> 20, (unsigned long long)restored, (unsigned long long)missed,
++             (unsigned long long)failures, (unsigned long long)bg, (unsigned long long)fg);
      }
      R(ctx, h);
  }
-@@ -569,7 +626,7 @@
+@@ -569,7 +631,7 @@
  static void view_level_layer(uint64_t view, uint32_t* out) {
      out[0] = out[1] = 0;
      ViewInfo v;
@@ -339,7 +345,7 @@
          if (v.flags & 4) out[0] = v.base_level;
          if (v.flags & 8) out[1] = v.min_layer;
      }
-@@ -801,17 +858,39 @@
+@@ -801,17 +863,39 @@
  // ================================================================ file
  NVN(nvnQueueSubmitCommands) {   // (queue, count, const NVNcommandHandle*)
      int n = (int)A(1);

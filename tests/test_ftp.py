@@ -24,8 +24,9 @@ class FtpTests(unittest.TestCase):
         install_root = f"/data/homebrew/{title['title_id']}"
         server = FakeFtp()
         self.addCleanup(server.close)
-        server.files["/data/sar-ps5/saves/keep.dat"] = b"save-me"
-        server.dirs.update({"/", "/data", "/data/sar-ps5", "/data/sar-ps5/saves"})
+        server.files["/data/BRPS64/saves/keep.dat"] = b"save-me"
+        server.files["/data/BRPS64/save/save_game_data.save"] = b"campaign"
+        server.dirs.update({"/", "/data", "/data/BRPS64", "/data/BRPS64/saves", "/data/BRPS64/save"})
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             title_dir = root / title["title_id"]
@@ -36,7 +37,9 @@ class FtpTests(unittest.TestCase):
             (title_dir / "sce_module" / "libc.prx").write_bytes(b"LIBC")
             (title_dir / "sce_sys" / "param.json").write_bytes(metadata)
             (title_dir / "sce_sys" / "icon0.png").write_bytes(b"PNG")
-            (title_dir / title["marker_name"]).write_text("/data/sar-ps5\n")
+            (title_dir / title["marker_name"]).write_text("/data/BRPS64\n")
+            (data_dir / "save").mkdir(parents=True)
+            (data_dir / "save" / "save_game_data.save").write_bytes(b"never replace")
             (data_dir / "saves").mkdir(parents=True)
             (data_dir / "saves" / "local.dat").write_bytes(b"do-not-upload")
             (data_dir / "game" / "exefs").mkdir(parents=True)
@@ -67,9 +70,11 @@ class FtpTests(unittest.TestCase):
         self.assertNotIn("KILL", server.verbs)
         self.assertEqual(server.files[f"{install_root}/eboot.bin"], b"EBOOT")
         self.assertEqual(server.files[f"{install_root}/sce_sys/param.json"], metadata)
-        self.assertEqual(server.files["/data/sar-ps5/game/exefs/main"], b"NSO")
-        self.assertEqual(server.files["/data/sar-ps5/saves/keep.dat"], b"save-me")
-        self.assertNotIn("/data/sar-ps5/saves/local.dat", server.files)
+        self.assertEqual(server.files["/data/BRPS64/game/exefs/main"], b"NSO")
+        self.assertEqual(server.files["/data/BRPS64/saves/keep.dat"], b"save-me")
+        self.assertNotIn("/data/BRPS64/saves/local.dat", server.files)
+        self.assertEqual(server.files["/data/BRPS64/save/save_game_data.save"], b"campaign")
+        self.assertEqual(server.files[f"{install_root}/sar_data_root.txt"], b"/data/BRPS64\n")
         stor_targets = [remote for how, remote in done if how == "stor"]
         self.assertTrue(stor_targets[-1].endswith("param.json"))
         self.assertTrue(any(remote.endswith("blob.bin") for remote in stor_targets))

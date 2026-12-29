@@ -13,7 +13,7 @@ class CommandHistoryTest(unittest.TestCase):
         self.assertTrue(compiler)
         with tempfile.TemporaryDirectory() as temp:
             exe = Path(temp) / "history"
-            subprocess.run([compiler, "-std=c++17", "-O2", "-I", str(root / "runtime/graphics"),
+            subprocess.run([compiler, "-std=c++17", "-O2", "-pthread", "-I", str(root / "runtime/graphics"),
                             str(root / "tests/test_command_history.cpp"), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)
 

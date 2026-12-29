@@ -8,12 +8,15 @@
 int main(int argc, char **argv) {
     if (argc != 6)
         return 2;
-    const std::string mode = argv[1];
+    std::string mode = argv[1];
+    const bool scan = mode.compare(0, 5, "scan-") == 0;
+    if (scan) mode.erase(0, 5);
     barrel_setup::Backup backup;
     std::string error;
     const auto title = std::strtoull(argv[4], nullptr, 10);
     const auto update = std::strtoul(argv[5], nullptr, 10);
-    bool ok = barrel_setup::inspect(argv[2], title, update, backup, error);
+    bool ok = scan ? barrel_setup::discover(argv[3], title, update, backup, error)
+                   : barrel_setup::inspect(argv[2], title, update, backup, error);
     if (ok && mode == "archive") {
         uint64_t offset = 0, size = 0;
         std::string game = std::string(argv[3]) + "/build-input/" + backup.fingerprint + "/game";

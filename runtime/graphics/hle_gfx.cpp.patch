@@ -1,10 +1,11 @@
 --- a/hle_gfx.cpp
 +++ b/hle_gfx.cpp
-@@ -14,10 +14,13 @@
+@@ -14,10 +14,14 @@
  #include "settings.h"
  #include "vk_render.h"
  
 +#include "debug_menu.h"
++#include "br_frame_clock.h"
 +namespace hos::vkr { uint64_t sar_texture_storage_size(const nvn::TexBuilder&); }
 +
  #ifdef _WIN32
@@ -15,7 +16,7 @@
  #endif
  
  #include <array>
-@@ -28,6 +31,7 @@
+@@ -28,6 +32,7 @@
  #include <utility>
  
  namespace hos {
@@ -23,7 +24,7 @@
  namespace {
  using namespace nvn;
  
-@@ -49,7 +53,7 @@
+@@ -49,7 +54,7 @@
      R(ctx, 0);
  }
  void camera_conn_event(CPUState* ctx) {   // (SystemEventType*) : jamais signalé
@@ -32,7 +33,7 @@
      R(ctx, 0);
  }
  void gs_true(CPUState* ctx) { R(ctx, 1); }
-@@ -76,18 +80,12 @@
+@@ -76,18 +81,12 @@
  // Index = valeur de nn::vi::BufferMaxResolution (table du moteur : 720p, 1080p, 1440p, 2160p).
  const uint32_t kDisplayW[4] = {1280, 1920, 2560, 3840}, kDisplayH[4] = {720, 1080, 1440, 2160};
  int display_mode() {
@@ -57,7 +58,7 @@
  }
  
  void vi_list_displays(CPUState* ctx) {   // DisplayInfo (0x60 o) : nom[0x40], bool limite, i64 nb calques, i64 l, i64 h
-@@ -97,8 +95,9 @@
+@@ -97,8 +96,9 @@
          memcpy(d, "Default", 8);
          d[0x40] = 1;
          *(int64_t*)(d + 0x48) = 1;
@@ -69,7 +70,7 @@
      }
      R(ctx, 1);
  }
-@@ -112,7 +111,7 @@
+@@ -112,18 +112,16 @@
  // Fréquence annoncée au jeu : RECOMP_REFRESH (60 par défaut). Le régulateur de cadence du moteur
  // cale ses présentations sur l'historique nn::vi::ListFrameHistory : sans lui il ajoute une
  // période entière après le travail de l'image (≈ 20 ms → 50 img/s).
@@ -77,8 +78,49 @@
 +uint32_t refresh_hz() { return (uint32_t)barrel_active_fps(); }   // recomp.ini : refresh_rate
  uint64_t vblank_period() { return rt_cntfrq() / refresh_hz(); }   // en ticks du compteur invité (31,25 MHz)
  // FrameInfo (0x28 o) : u64 état (2 = affichée), u64 numéro d'image, u64 ?, Tick, Tick
- struct FrameRec { uint64_t num = 0, queued = 0, shown = 0; };
-@@ -478,12 +477,7 @@
+-struct FrameRec { uint64_t num = 0, queued = 0, shown = 0; };
+ std::mutex g_hist_lk;
+-FrameRec g_hist[16];
+-uint64_t g_hist_n = 0;
++sar::DisplayHistory g_hist;
+ }  // namespace
+ uint64_t vi_vblank_period() { return vblank_period(); }
+ void vi_frame_displayed(uint64_t frame, uint64_t queued_tick, uint64_t shown_tick) {
+     std::lock_guard<std::mutex> lk(g_hist_lk);
+-    g_hist[g_hist_n++ % 16] = {frame, queued_tick, shown_tick};
++    g_hist.push(frame, queued_tick, shown_tick);
+ }
+ namespace {
+ void vi_frame_history(CPUState* ctx) {   // (FrameInfo* out, int count, Layer const*) → nombre
+@@ -131,23 +129,10 @@
+     // Le régulateur du moteur compte les vblanks entre affichages successifs. RECOMP_FH_MODE=9 : vide.
+     static const bool off = getenv("RECOMP_FH_MODE") && atoi(getenv("RECOMP_FH_MODE")) == 9;
+     std::lock_guard<std::mutex> lk(g_hist_lk);
+-    uint64_t avail = off ? 0 : std::min<uint64_t>(g_hist_n, 16);
+-    int32_t n = (int32_t)A(1);
+-    if (!A(0) || n <= 0) {
+-        R(ctx, avail);
+-        return;
+-    }
+-    uint64_t k = std::min<uint64_t>((uint64_t)n, avail);
+-    uint64_t now = rt_cntvct(), per = vblank_period();
+-    uint64_t* o = P<uint64_t>(A(0));
+-    uint32_t written = 0;
+-    for (uint64_t i = 0; i < k; i++) {   // du plus ancien au plus récent
+-        const FrameRec& r = g_hist[(g_hist_n - k + i) % 16];
+-        if (r.shown > now) continue;   // pas encore affichée (vblank futur)
+-        uint64_t* e = o + 5 * written++;
+-        e[0] = 2, e[1] = r.num, e[2] = 0, e[3] = r.shown, e[4] = r.shown + per;
+-    }
+-    R(ctx, written);
++    const auto n = static_cast<int32_t>(A(1));
++    uint64_t *out = A(0) && n > 0 ? P<uint64_t>(A(0)) : nullptr;
++    const auto visible = off ? 0u : g_hist.read(rt_cntvct(), vblank_period(), out, n);
++    R(ctx, visible);
+ }
+ void vi_120hz(CPUState* ctx) {   // (Display*, bool) : option 120 Hz du jeu
+     HLOG("gfx", "nn::vi::SetDisplay120HzRefreshRateCapability(%d) (virtual display: %u Hz, RECOMP_REFRESH)",
+@@ -478,12 +463,7 @@
  NVN(nvnTextureBuilderGetFormat) { R(ctx, g_texb[A(0)].format); }
  NVN(nvnTextureBuilderGetTarget) { R(ctx, g_texb[A(0)].target); }
  NVN(nvnTextureBuilderGetStorageSize) {

@@ -1,6 +1,22 @@
 --- a/nvn_gpu.cpp
 +++ b/nvn_gpu.cpp
-@@ -39,7 +39,7 @@
+@@ -13,6 +13,7 @@
+ #endif
+
+ #include "nvn_exec.h"
++#include "br_frame_clock.h"
+ #include "gfx.h"
+ #include "vk_render.h"
+ #include "settings.h"
+@@ -21,6 +22,7 @@
+ #include <chrono>
+ #include <condition_variable>
+ #include <deque>
++#include <vector>
+ #include <thread>
+
+ namespace hos {
+@@ -39,7 +41,7 @@
  
  struct Item {
      enum Kind { Cmds, Present, Fence, Wait, Flush, PoolReleased, TextureReleased } k = Cmds;
@@ -9,16 +25,79 @@
      uint64_t a = 0, b = 0, q = 0;   // q : tick de mise en file (présentation)
      int32_t crop[4] = {0, 0, 0, 0};
      float clear[4] = {0, 0, 0, 1};
-@@ -190,6 +190,8 @@
+@@ -54,6 +56,8 @@
+ std::once_flag g_started;
+ // RECOMP_PERF : temps cumulés (µs) depuis le dernier rapport
+ std::atomic<uint64_t> g_t_sync{0}, g_t_acq{0}, g_t_busy{0}, g_t_flush{0}, g_n_sync{0}, g_n_flush{0};
++thread_local bool submission_worker = false;
++uint64_t queue_sync_us = 0, queue_timeouts = 0;
+ inline uint64_t now_us() {
+     return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+@@ -144,11 +148,16 @@
+         // Le GPU n'attend pas le vblank : seul l'affichage y est calé. La contre-pression vient de
+         // l'acquisition d'une texture de fenêtre (gpu_acquire_wait), comme sur la console.
+         uint64_t per = vi_vblank_period(), now = rt_cntvct();
+-        uint64_t vb = (now / per + 1) * per;
++        uint64_t vb = br_next_refresh(now, per);
+         bool a_l_heure;   // l'image suit la précédente d'un seul vblank (ou c'est la première)
+         {
+             std::lock_guard<std::mutex> lk(g_q_lk);
+-            if (vb <= g_last_vb) vb = g_last_vb + per;
++            static uint64_t previous_period = 0;
++            if (previous_period != per) {
++                // A live rate change begins a new cadence after pending displays.
++                if (g_last_vb >= vb) vb = br_next_refresh(g_last_vb,per);
++                previous_period = per;
++            } else if (vb <= g_last_vb) vb = g_last_vb + per;
+             a_l_heure = !g_last_vb || vb == g_last_vb + per;
+             g_last_vb = vb;
+             g_disp.push_back(vb);
+@@ -190,7 +199,10 @@
      }
  }
  
 +extern "C" void svc_retry_physical_releases();
 +
  void gpu_thread() {
++    submission_worker = true;
      for (;;) {
          Item it;
-@@ -229,6 +231,8 @@
+         {
+@@ -203,12 +215,31 @@
+             g_gpu_phase.store("translating the game's graphics commands");
+         }
+         uint64_t t0 = now_us();
++        if (it.k == Item::Present) sar::pace_window = {};
+         run_item(it);
+         const uint64_t dt = now_us() - t0;
+         g_t_busy += dt;
+         static std::atomic<uint64_t> par_type[7], nb_type[7];   // RECOMP_PERF : temps occupé par type d'élément
+         if (it.k >= 0 && it.k < 7) par_type[it.k] += dt, nb_type[it.k]++;
+-        if (it.k == Item::Present && getenv("RECOMP_PERF") && it.b % 120 == 0) {
++        static const bool verbose_perf = getenv("RECOMP_PERF") != nullptr;
++        if (it.k == Item::Present && !verbose_perf && sar::pace_window.start) {
++            g_t_sync.exchange(0);
++            g_exec_ns.exchange(0);
++            par_type[1].exchange(0);
++            g_t_acq.exchange(0);
++            queue_sync_us = queue_timeouts = 0;
++        }
++        if (it.k == Item::Present && !verbose_perf && sar::pace_window.report) {
++            // Game-side waits can overlap the work of the submission thread.
++            const auto total = g_t_sync.exchange(0);
++            HLOG("pace", "frame %llu ms/frame: commands %.2f, present %.2f, sync %.2f, acquire %.2f, game waits %.2f, queue waits %.2f, queue timeouts %llu",
++                 (unsigned long long)it.b, g_exec_ns.exchange(0) / 120e6, par_type[1].exchange(0) / 120e3,
++                 total / 120e3, g_t_acq.exchange(0) / 120e3,
++                 (total - std::min(total,queue_sync_us)) / 120e3, queue_sync_us / 120e3,
++                 (unsigned long long)queue_timeouts);
++            queue_sync_us = queue_timeouts = 0;
++        }
++        if (it.k == Item::Present && verbose_perf && it.b % 120 == 0) {
+             HLOG("perf", "nvn_execute: %.2f ms/frame", g_exec_ns.exchange(0) / 120e6);
+             HLOG("perf", "GPU thread items (ms/frame, count): commands %.2f (%llu) present %.2f (%llu) fence %.2f (%llu) "
+                          "wait %.2f (%llu) finish %.2f (%llu) pools %.2f textures %.2f",
+@@ -229,6 +260,8 @@
              g_busy = false;   // (une présentation a déjà quitté g_presents dans run_item)
              g_idle_cv.notify_all();
          }
@@ -27,16 +106,42 @@
      }
  }
  
-@@ -270,7 +274,7 @@
+@@ -261,20 +294,28 @@
+     if (ready()) return 0;   // ALREADY_SIGNALED
+     if (timeout_ns == 0) return 2;
+     uint64_t t0 = now_us();
+-    struct Acc { uint64_t t0; ~Acc() { g_t_sync += now_us() - t0, g_n_sync++; } } acc{t0};
++    struct Acc { uint64_t t0; ~Acc() {
++        const auto dt = now_us() - t0;
++        if (submission_worker) queue_sync_us += dt;
++        g_t_sync += dt;
++        ++g_n_sync;
++    } } acc{t0};
+     if (timeout_ns < 0 || (uint64_t)timeout_ns > 3600ull * 1000000000ull) {
+         g_sync_cv.wait(lk, ready);
+         return 1;   // CONDITION_SATISFIED
+     }
+-    return g_sync_cv.wait_for(lk, std::chrono::nanoseconds(timeout_ns), ready) ? 1 : 2;
++    if (g_sync_cv.wait_for(lk, std::chrono::nanoseconds(timeout_ns), ready)) return 1;
++    if (submission_worker) ++queue_timeouts;
++    return 2;
  }
  
  // ---------------------------------------------------------------- file GPU
 -void gpu_submit(std::shared_ptr<std::vector<Op>> ops) {
+-    {   // les FenceSync de la liste deviennent « en attente » dès la soumission
 +void gpu_submit(std::shared_ptr<sar::CommandList<Op>> ops) {
-     {   // les FenceSync de la liste deviennent « en attente » dès la soumission
++    // Publish every fence before the queue sees this submission, even
++    // when replaying an archived command handle.
++    if (!ops->fences.empty()) {
          std::lock_guard<std::mutex> lk(g_sync_lk);
-         for (const Op& o : *ops)
-@@ -327,6 +331,15 @@
+-        for (const Op& o : *ops)
+-            if (o.t == OpType::FenceSync && o.a[0]) g_syncs[o.a[0]].want++;
++        for (const auto sync : ops->fences) ++g_syncs[sync].want;
+     }
+     Item it;
+     it.k = Item::Cmds;
+@@ -327,6 +368,15 @@
  }
  // Pool libéré par le jeu : ses imports Vulkan sont retirés dans l'ordre de la file, après les commandes déjà
  // soumises qui pouvaient encore le lire (vkr::pools_released).

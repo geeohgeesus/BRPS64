@@ -15,6 +15,54 @@ static const uint32_t K[64] = {
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 };
 
+// Use the CPU's SHA-256 instructions for the same full-file digest when
+// available. The portable block routine also handles unaligned tails.
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__)) && !defined(BRPS64_SCALAR_SHA)
+#include <cpuid.h>
+#include <immintrin.h>
+
+static int sha_supported(void) {
+    unsigned a, b, c, d;
+    return __get_cpuid(1, &a, &b, &c, &d) && (c & (1u << 9)) && (c & (1u << 19)) &&
+           __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & (1u << 29));
+}
+
+__attribute__((target("sha,ssse3,sse4.1")))
+static void sha_blocks(uint32_t h[8], const uint8_t *p, size_t count) {
+    const __m128i swap = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+    __m128i abcd = _mm_loadu_si128((const __m128i *)h);
+    __m128i efgh = _mm_loadu_si128((const __m128i *)(h + 4));
+    __m128i tmp = _mm_shuffle_epi32(abcd, 0xb1);
+    efgh = _mm_shuffle_epi32(efgh, 0x1b);
+    __m128i abef = _mm_alignr_epi8(tmp, efgh, 8);
+    __m128i cdgh = _mm_blend_epi16(efgh, tmp, 0xf0);
+    for (; count; --count, p += 64) {
+        __m128i saved_abef = abef, saved_cdgh = cdgh;
+        __m128i words[4];
+        for (unsigned i = 0; i < 4; ++i)
+            words[i] = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 16*i)), swap);
+        for (unsigned i = 0; i < 16; ++i) {
+            const unsigned j = i & 3;
+            if (i >= 4) {
+                __m128i x = _mm_sha256msg1_epu32(words[j], words[(j + 1) & 3]);
+                __m128i y = _mm_alignr_epi8(words[(j + 3) & 3], words[(j + 2) & 3], 4);
+                words[j] = _mm_sha256msg2_epu32(_mm_add_epi32(x, y), words[(j + 3) & 3]);
+            }
+            __m128i w = _mm_add_epi32(words[j], _mm_loadu_si128((const __m128i *)(K + 4*i)));
+            cdgh = _mm_sha256rnds2_epu32(cdgh, abef, w);
+            abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(w, 0x0e));
+        }
+        abef = _mm_add_epi32(abef, saved_abef);
+        cdgh = _mm_add_epi32(cdgh, saved_cdgh);
+    }
+    tmp = _mm_shuffle_epi32(abef, 0x1b);
+    cdgh = _mm_shuffle_epi32(cdgh, 0xb1);
+    _mm_storeu_si128((__m128i *)h, _mm_blend_epi16(tmp, cdgh, 0xf0));
+    _mm_storeu_si128((__m128i *)(h + 4), _mm_alignr_epi8(cdgh, tmp, 8));
+}
+#define BRPS64_SHA_EXT 1
+#endif
+
 #define ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
 
 static void block(uint32_t h[8], const uint8_t *p) {
@@ -54,6 +102,13 @@ void pl_sha256_update(Sha256 *s, const void *data, size_t n) {
         block(s->h, s->buf);
         s->fill = 0;
     }
+#ifdef BRPS64_SHA_EXT
+    if (n >= 4096 && sha_supported()) {
+        sha_blocks(s->h, p, n / 64);
+        p += n - n % 64;
+        n %= 64;
+    }
+#endif
     for (; n >= 64; p += 64, n -= 64) block(s->h, p);
     memcpy(s->buf, p, n);
     s->fill = n;

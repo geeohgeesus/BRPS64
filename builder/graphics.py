@@ -41,6 +41,8 @@ def game_renderer(compiler, flags, upstream: Path, root: Path, build: Path) -> l
     target = flags[flags.index("-target") + 1]
     objects = []
     write_boot_image(staged / "brps64-background.bgra")
+    from builder.language_art import write_language_art
+    write_language_art(staged / "brps64-language.bin")
     artwork = staged / "boot_image.o"
     subprocess.run([compiler, "-target", target, "-c", str((adapter / "boot_image.S").resolve()),
                     "-o", str(artwork.resolve())], cwd=staged, check=True)

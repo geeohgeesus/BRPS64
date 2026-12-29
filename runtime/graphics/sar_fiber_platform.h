@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include "sar_fiber_machine.h"
+#include "../include/br_flight_timing.h"
 #include "sar_cpu_pages.h"
 #ifdef SAR_GAME_GPU
 #include <atomic>
@@ -81,6 +82,7 @@ struct SarFiberStack {
 
 struct SarFiberContext {
     SarFiberMachine cpu;
+    BrFlightTimer flight{};
     SarFiberStack stack;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t ready = PTHREAD_COND_INITIALIZER;
@@ -135,12 +137,14 @@ inline void sar_fiber_scheduler(void *) {
     for (;;) {
         SarFiberContext *from = worker.active;
         SarFiberContext *to = worker.next;
+        if (from->flight.depth) br_flight_park(&from->flight, br_flight_now());
         pthread_mutex_lock(&from->lock);
         from->parked = true;
         pthread_cond_broadcast(&from->ready);
         pthread_mutex_unlock(&from->lock);
         sar_claim_fiber(to);
         worker.active = to;
+        if (to->flight.depth) br_flight_resume(&to->flight, br_flight_now());
         worker.scheduler.switch_to(to->cpu);
     }
 }

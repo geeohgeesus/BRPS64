@@ -89,9 +89,25 @@ static PyObject *read_input_file(PyObject *arg, off_t minimum, off_t maximum) {
     return bytes;
 }
 
+void barrel_checkpoint_module(const void *, size_t);
+int barrel_reuse_unit(const char *);
+static PyObject *reuse_unit(PyObject *self, PyObject *arg) {
+    (void)self;
+    const char *path = PyUnicode_AsUTF8(arg);
+    if (!path) return NULL;
+    int reused = barrel_reuse_unit(path);
+    if (reused < 0) {
+        PyErr_SetString(PyExc_RuntimeError, "CPU queue stopped during resume");
+        return NULL;
+    }
+    return PyBool_FromLong(reused);
+}
+
 static PyObject *read_module(PyObject *self, PyObject *arg) {
     (void)self;
-    return read_input_file(arg, 256, 512ll << 20);
+    PyObject *module = read_input_file(arg, 256, 512ll << 20);
+    if (module) barrel_checkpoint_module(PyBytes_AS_STRING(module), (size_t)PyBytes_GET_SIZE(module));
+    return module;
 }
 
 static PyObject *read_render_settings(PyObject *self, PyObject *arg) {
@@ -100,7 +116,7 @@ static PyObject *read_render_settings(PyObject *self, PyObject *arg) {
 }
 
 int barrel_submit_source(const char *, const char *, size_t);
-void barrel_begin_compile(const char *);
+void barrel_begin_compile(const char *, const char *);
 #include "../runtime/setup/direct_target.h"
 
 static PyObject *direct_targets(PyObject *self, PyObject *args) {
@@ -128,6 +144,7 @@ static PyObject *direct_targets(PyObject *self, PyObject *args) {
     return targets;
 }
 
+int barrel_setup_cancelled(void);
 static PyObject *write_unit(PyObject *self, PyObject *args) {
     (void)self;
     const char *path, *data;
@@ -135,7 +152,8 @@ static PyObject *write_unit(PyObject *self, PyObject *args) {
     if (!PyArg_ParseTuple(args, "sy#", &path, &data, &size)) return NULL;
     int result = barrel_submit_source(path, data, (size_t)size);
     if (result != 0) {
-        PyErr_Format(PyExc_RuntimeError, "Native C++ compilation failed (%d)", result);
+        if (barrel_setup_cancelled()) PyErr_SetString(PyExc_InterruptedError, "Build cancelled");
+        else PyErr_Format(PyExc_RuntimeError, "Native C++ compilation failed (%d)", result);
         return NULL;
     }
     Py_RETURN_NONE;
@@ -145,12 +163,15 @@ int barrel_setup_cpu_progress(const char *, unsigned long long, unsigned long lo
 int barrel_compile_queued(const char *, const char *);
 void barrel_reset_queue(void);
 
+int barrel_object_progress(size_t);
 static PyObject *progress(PyObject *self, PyObject *args) {
     (void)self;
     const char *stage;
     unsigned long long done, total;
     if (!PyArg_ParseTuple(args,"sKK",&stage,&done,&total)) return NULL;
-    if (!barrel_setup_cpu_progress(stage,done,total)) {
+    int keep = !strcmp(stage, "Building CPU objects") ? barrel_object_progress((size_t)total)
+                                                      : barrel_setup_cpu_progress(stage,done,total);
+    if (!keep) {
         PyErr_SetString(PyExc_InterruptedError,"Build cancelled");
         return NULL;
     }
@@ -217,6 +238,15 @@ static PyObject *have_shader(PyObject *self, PyObject *arg) {
     if (!key) return NULL;
     return PyBool_FromLong(barrel_have_shader(key));
 }
+static PyObject *unsupported_shader(PyObject *self, PyObject *args) {
+    (void)self;
+    const char *key, *stage, *reason;
+    if (!PyArg_ParseTuple(args, "sss", &key, &stage, &reason)) return NULL;
+    host_log_sync("shader", "Unsupported %.16s (%s): %.128s", key, stage,
+                  reason[0] ? reason : "translator did not supply a reason");
+    Py_RETURN_NONE;
+}
+
 static PyObject *save_shader(PyObject *self, PyObject *args) {
     (void)self;
     const char *key,*stage,*source,*metadata;
@@ -271,9 +301,11 @@ static PyMethodDef methods[] = {
     {"save_overlay",save_overlay,METH_O,NULL},{"crc32",crc32_bytes,METH_O,NULL},{"sha1_bytes",sha1_bytes,METH_O,NULL},
     {"read_archive",read_archive,METH_VARARGS,NULL}, {"lz4_dict",lz4_dict,METH_VARARGS,NULL},
     {"sha1_id",sha1_id,METH_O,NULL}, {"have_shader",have_shader,METH_O,NULL},
+    {"unsupported_shader",unsupported_shader,METH_VARARGS,NULL},
     {"save_shader",save_shader,METH_VARARGS,NULL},
     {"progress",progress,METH_VARARGS,NULL},
     {"read_render_settings",read_render_settings,METH_O,NULL},
+    {"reuse_unit",reuse_unit,METH_O,NULL},
     {"read_module",read_module,METH_O,NULL}, {"write_unit",write_unit,METH_VARARGS,NULL},
     {"lz4", decompress, METH_VARARGS, NULL}, {"sha256", digest, METH_O, NULL}, {NULL, NULL, 0, NULL}
 };
@@ -345,7 +377,7 @@ int brps64_generate_module(const char *input, const char *name, const char *out)
     barrel_reset_queue();
     int started = brps64_start_python();
     if (started != 0) return started;
-    barrel_begin_compile(name);
+    barrel_begin_compile(name, out);
     host_log_sync("setup", "Embedded CPU translator initialized");
     PyObject *module = PyImport_ImportModule("brps64_lift");
     PyObject *result = module ? PyObject_CallMethod(module, "lift", "sss", input, name, out) : NULL;

@@ -15,7 +15,7 @@ body:
     attributes:
       label: PS5 model, firmware, and BRPS64 release
       description: Include whichever details you know. The release tag is on the BRPS64 download page.
-      placeholder: "For example, base PS5, firmware 13.60, BRPS64 V1.0.0"
+      placeholder: "For example, base PS5, firmware 13.60, BRPS64 V1.1.0"
   - type: textarea
     id: reproduce
     attributes:
@@ -26,6 +26,6 @@ body:
     attributes:
       label: Crash or session log
       description: |
-        This is optional. Use your PS5 file manager or FTP client to copy a log from `/data/sar-ps5/logs/`.
+        This is optional. Use your PS5 file manager or FTP client to copy a log from `/data/BRPS64/logs/`.
         For a crash, look for the `crash-<number>.log` with the matching modification time. For a freeze or build failure, the relevant part of `boot.log` helps.
         Drag the file here or paste an excerpt. Reports and attachments are public. Remove personal details and share only the relevant log.

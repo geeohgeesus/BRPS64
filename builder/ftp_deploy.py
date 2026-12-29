@@ -24,7 +24,7 @@ ALWAYS_UPLOAD = frozenset(
         "symbols.txt",
     }
 )
-SKIP_DIRS = frozenset({"saves", "logs"})
+SKIP_DIRS = frozenset({"save", "saves", "logs"})
 
 
 class FtpForbidden(RuntimeError):
@@ -120,7 +120,7 @@ def iter_uploads(title_dir: Path, data_dir: Path, title_root: str, data_root: st
                 continue
             rel = path.relative_to(local_root).as_posix()
             parts = rel.split("/")
-            if skip_dirs and (parts[0] in SKIP_DIRS or (len(parts) > 1 and parts[0] in SKIP_DIRS)):
+            if skip_dirs and parts[0] in SKIP_DIRS:
                 continue
             if path.name == "param.json" and "sce_sys" in parts:
                 continue

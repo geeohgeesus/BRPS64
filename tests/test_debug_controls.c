@@ -1,4 +1,5 @@
 #include "../games/spaceanimals/debug_menu.h"
+#include "game_language.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -12,6 +13,30 @@ void host_log(const char *tag, const char *fmt, ...) { (void)tag; (void)fmt; }
 int main(int argc, char **argv) {
     assert(argc == 2);
     root = argv[1];
+    assert(!br_language_load(root, 0));
+    assert(!strcmp(br_game_language()->code, "ja"));
+    assert(!strcmp(barrel_native_caption(BrLanguageRow), "FOLLOW PS5"));
+    barrel_native_adjust(BrLanguageRow, -1);
+    assert(!strcmp(br_game_language()->code, "ja"));
+    assert(!strcmp(barrel_native_caption(BrLanguageRow), br_languages[BR_LANG_COUNT - 1].label));
+    assert(br_language_load(root, 1) && !strcmp(br_game_language()->code, "zh-Hant"));
+    for (unsigned i = 0; i < BR_LANG_COUNT; ++i) {
+        unsigned before = barrel_native_revision();
+        barrel_native_adjust(BrLanguageRow, 1);
+        assert(barrel_native_revision() != before && br_language_choice() == i);
+        assert(!strcmp(br_game_language()->code, "zh-Hant"));
+        assert(!strcmp(barrel_native_caption(BrLanguageRow), br_languages[i].label));
+    }
+    root = "";
+    barrel_native_adjust(BrLanguageRow, 1);
+    assert(!strcmp(barrel_native_caption(BrLanguageRow), "Save failed"));
+    assert(br_language_choice() == BR_LANG_COUNT - 1);
+    root = argv[1];
+    barrel_native_adjust(BrLanguageRow, 1);
+    assert(!strcmp(barrel_native_caption(BrLanguageRow), "FOLLOW PS5"));
+    assert(br_language_load(root, 17) && !strcmp(br_game_language()->code, "pt-BR"));
+    assert(br_language_load(root, 99) && !strcmp(br_game_language()->code, "en-US"));
+    assert(!resize_events && !barrel_cheat_mask());
     barrel_debug_init();
     BarrelMode modes[] = {{3840,2160,120000}, {2560,1440,60000}, {1920,1080,60000},
                           {1280,720,59940}, {1280,720,60000}, {1280,720,50000}};

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import marshal
 from pathlib import Path
@@ -46,6 +47,7 @@ def frozen_tools(build: Path, upstream: Path, cpython: Path) -> Path:
         public = name if name.startswith("brps64_") else "brps64_" + name
         modules[public + ".py"] = (scripts / (name + ".py")).read_bytes()
     modules["brps64_render_profile.py"] = (ROOT / "builder/render_profile.py").read_bytes()
+    modules["brps64_online_labels.py"] = (ROOT / "builder/online_labels.py").read_bytes()
     hooks = (ROOT / "games/spaceanimals/hooks.txt").read_text().splitlines()
     entries = tuple(tuple(line.split()) for line in hooks if line.strip() and not line.startswith("#"))
     modules["brps64_recipe.py"] = f"HOOKS = {entries!r}\n".encode()
@@ -143,6 +145,20 @@ def console_objects(clang: str, sdk: Path, build: Path, upstream: Path, flags: l
         + "static const char *const guest_wraps[] = {\n" + "".join(f'    "{w}",\n' for w in wraps) + "};\n")
     objects.append(compile_one(asm, asm_options))
     frozen = frozen_tools(build, upstream, cpython)
+    # Cache entries must survive player/UI-only updates, never a change to
+    # translation, instruction discovery, the bundled compiler or its headers.
+    recipe = hashlib.sha256(b"BRPS64 CPU checkpoint v1\0")
+    dependencies = [
+        src / "lift.py", src / "sink.py", src / "cc-unit.cpp", src / "generate.c",
+        src / "cc-port.c", ROOT / "runtime/setup/direct_target.h",
+        ROOT / "games/spaceanimals/hooks.txt", ROOT / "config/console-sdk.json",
+        *sorted((build / "python/a64").glob("*.py")),
+    ]
+    for file in dependencies:
+        recipe.update(hashlib.sha256(file.read_bytes()).digest())
+    for virtual, file in headers:
+        recipe.update(virtual.encode() + b"\0" + hashlib.sha256(file.read_bytes()).digest())
+    (build / "cpu-recipe.h").write_text(f'#define BRPS64_CPU_RECIPE "{recipe.hexdigest()}"\n')
     for source in (src / "generate.c", frozen, src / "cc-port.c", hacl / "Hacl_Hash_SHA1.c"):
         objects.append(compile_one(source, c_options))
     for source in (src / "cc-unit.cpp", src / "shader-bridge.cpp"):

@@ -10,6 +10,7 @@
 #include <mutex>
 #include <new>
 #include <type_traits>
+#include <vector>
 
 namespace sar {
 
@@ -97,6 +98,10 @@ struct CommandAllocator {
 };
 
 template<class Op>
-using CommandList = std::deque<Op, CommandAllocator<Op>>;
+struct CommandList final : std::deque<Op, CommandAllocator<Op>> {
+    using std::deque<Op, CommandAllocator<Op>>::deque;
+    // Immutable after publication. Repeated fences matter, even for one sync.
+    std::vector<uint64_t> fences;
+};
 
 } // namespace sar

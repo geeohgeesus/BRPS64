@@ -29,9 +29,11 @@ SOURCES = (
     "runtime/src/dispatch.c",
     "runtime/src/shader.c",
     "runtime/src/hid.c",
+    "runtime/src/hid_coop.c",
     "runtime/src/fs.c",
     "runtime/src/svc.c",
     "runtime/src/ipc_hle.c",
+    "runtime/src/game_language.c",
     "runtime/src/ipc_svc.c",
     "runtime/src/display_surface.c",
     "runtime/src/present.c",
@@ -216,7 +218,6 @@ def link_runtime(sdk: Path, title: dict, build: Path, radv: bool = True, *, incl
     game_gpu = radv
     if game_gpu:
         ensure_upstream()
-    if game_gpu:
         flags.append("-DSAR_GAME_GPU")
     clang = str(tools / "clang")
     objs: list[str] = []
@@ -239,7 +240,8 @@ def link_runtime(sdk: Path, title: dict, build: Path, radv: bool = True, *, incl
             obj = build / (name + ".o")
             compile_flags = flags if name.endswith(".c") else cpp_flags
             _run([clang, *compile_flags, f"-DSAR_INPUT_TITLE=0x{title['game_title_id']}ULL",
-                  f"-DSAR_INPUT_VERSION={title['game_version']}u", "-c", str(setup / name),
+                  f"-DSAR_INPUT_VERSION={title['game_version']}u",
+                  f'-DBRPS64_VERSION="{title["app_version"]}"', "-c", str(setup / name),
                   "-o", str(obj)], f"compile setup {name}")
             objs.append(str(obj))
 

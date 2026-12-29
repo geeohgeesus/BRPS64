@@ -4,7 +4,7 @@ BRPS64 builds on SerenityG4K’s SpaceAnimalsRecomp. Original BRPS64 contributio
 
 ## BRPS64 contributions
 
-BRPS64 adapts SpaceAnimalsRecomp’s recompiler and runtime and Pit Stop’s compiler interface to build and play a user-supplied backup on PS5. The port adds backup selection and verification, compilation scheduling, game launch, graphics-memory and frame-pacing changes, and DualSense controls. It adds PS5 display controls and infinite wingman health to the game’s native mission menu. The original mission menu, gameplay, game art, and sound come from the player’s backup. Development and testing used Grok and OpenAI Codex.
+BRPS64 adapts SpaceAnimalsRecomp’s recompiler and runtime and Pit Stop’s compiler interface to build and play a user-supplied backup on PS5. The port adds automatic backup detection and verification, compilation scheduling, game launch, graphics-memory and frame-pacing changes, and local two-controller co-op with DualSense role switching. It adds PS5 display controls and infinite wingman health to the game’s native mission menu. The original mission menu, gameplay, game art, and sound come from the player’s backup. Development and testing used Grok and OpenAI Codex.
 
 ## Components in the PS5 build
 

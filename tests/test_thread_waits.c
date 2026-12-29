@@ -338,6 +338,43 @@ static int test_event_waits(uint64_t addr) {
     return pulse_result;
 }
 
+enum { RAPID_PASSES = 2000 };
+typedef struct {
+    uint64_t addr;
+    unsigned completed;
+} RapidHandoff;
+
+static void *rapid_waiter(void *arg) {
+    RapidHandoff *pass = arg;
+    svc_create_main_thread();
+    for (unsigned i = 0; i < RAPID_PASSES; ++i) {
+        if (call(0x34, pass->addr, 1, 1, 1000000000LL)) break;
+        ++pass->completed;
+    }
+    return NULL;
+}
+
+static int test_rapid_handoffs(uint64_t addr) {
+    RapidHandoff pass = {.addr = addr};
+    pthread_t thread;
+    set_word(addr, 0);
+    const int64_t start = now_ns();
+    const int64_t deadline = start + 5000000000LL;
+    if (pthread_create(&thread, NULL, rapid_waiter, &pass)) return 40;
+    // The decrement identifies a queued wait. Wake it immediately, including
+    // during the transition from polling to sleeping. Each wake restores 0.
+    unsigned sent = 0;
+    while (sent < RAPID_PASSES && now_ns() < deadline) {
+        if (word(addr) != UINT32_MAX) continue;
+        if (call(0x35, addr, 1, UINT32_MAX, 1)) break;
+        ++sent;
+    }
+    pthread_join(thread, NULL);
+    if (sent != RAPID_PASSES || pass.completed != sent || word(addr)) return 41;
+    fprintf(stderr, "Rapid handoff mean %.3f us\n", (now_ns() - start) / (1000.0 * sent));
+    return 0;
+}
+
 static int test_address_waits(uint64_t addr) {
     static AddressWaiter finite, signalled, cancelled;
     static const uint32_t bad_state = 1u | (125u << 9);
@@ -381,5 +418,7 @@ static int test_address_waits(uint64_t addr) {
     const int fifo = test_address_wake_order(addr, 0);
     const int priority = test_address_wake_order(addr, 1);
     if (fifo || priority) return 34;
+    const int rapid = test_rapid_handoffs(addr);
+    if (rapid) return rapid;
     return test_event_waits(addr + 32);
 }

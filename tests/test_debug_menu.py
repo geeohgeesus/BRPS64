@@ -18,6 +18,7 @@ class DebugMenuTests(unittest.TestCase):
             subprocess.run([str(exe)], check=True)
             subprocess.run([cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-pthread",
                             "-I", str(root / "ps5host/include"), "-I", str(root / "runtime/include"),
+                            str(root / "runtime/src/game_language.c"),
                             str(root / "tests/test_debug_controls.c"), str(root / "games/spaceanimals/debug_menu.c"),
                             "-o", str(exe)], check=True)
             subprocess.run([str(exe), temp], check=True)

@@ -86,10 +86,59 @@ static void read_marker(char *dst, size_t cap) {
     }
 }
 
+/* Data moves as a unit before any files are opened. Old players leave
+ * sar_data_root.txt in app0, so accept either spelling on every boot.
+ * Keep the selected storage device and leave custom folder names alone. */
+static int data_has(const char *root, const char *item) {
+    char path[576];
+    struct stat st;
+    int n = snprintf(path, sizeof path, "%s/%s", root, item);
+    return n > 0 && (size_t)n < sizeof path && stat(path, &st) == 0;
+}
+
+static void select_data_folder(void) {
+    static const char old_name[] = "sar-ps5", new_name[] = "BRPS64";
+    char legacy[sizeof g_root], next[sizeof g_root];
+    size_t n = strlen(g_root);
+    while (n > 1 && g_root[n - 1] == '/') g_root[--n] = 0;
+    const char *leaf = strrchr(g_root, '/');
+    if (!leaf || (strcmp(leaf + 1, old_name) && strcmp(leaf + 1, new_name))) return;
+    size_t prefix = (size_t)(leaf + 1 - g_root);
+    if (prefix + sizeof old_name > sizeof legacy) return;
+    memcpy(legacy, g_root, prefix);
+    memcpy(legacy + prefix, old_name, sizeof old_name);
+    memcpy(next, g_root, prefix);
+    memcpy(next + prefix, new_name, sizeof new_name);
+
+    // Only migrate a BRPS64 data directory. Never follow a legacy symlink.
+    int fd = open(legacy, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (fd >= 0) {
+        close(fd);
+        int old_save = data_has(legacy, "save/save_game_data.save");
+        int old_build = data_has(legacy, "current-build") || data_has(legacy, "guest.elf");
+        if (old_save || old_build || data_has(legacy, "sar.ini") ||
+            data_has(legacy, "language.ini") || data_has(legacy, "build-input")) {
+            // On the same volume rename is atomic, including an empty
+            // destination. It cannot replace a populated directory.
+            if (rename(legacy, next) != 0) {
+                int new_save = data_has(next, "save/save_game_data.save");
+                int new_build = data_has(next, "current-build") || data_has(next, "guest.elf");
+                // Leave both trees intact. Prefer a saved campaign, then a
+                // usable build. On rename failure, never start from scratch.
+                if (!new_save && (old_save || !new_build)) {
+                    memcpy(g_root, legacy, prefix + sizeof old_name);
+                    return;
+                }
+            }
+        }
+    }
+    memcpy(g_root, next, prefix + sizeof new_name);
+}
+
 static void ensure_tree(const char *root) {
     char sub[576];
     static const char *parts[] = {
-        "", "/logs", "/saves", "/mods", "/shader-cache", "/mesa-cache",
+        "", "/logs", "/save", "/mods", "/shader-cache", "/mesa-cache",
         "/game", "/game/exefs", "/game/romfs", NULL
     };
     int i;
@@ -166,6 +215,7 @@ void host_paths_init(void) {
     if (g_root[0] == '\0') {
         snprintf(g_root, sizeof g_root, "%s", SAR_DATA_DEFAULT);
     }
+    select_data_folder();
     ensure_tree(g_root);
     host_refresh_build_root();
     snprintf(g_ini, sizeof g_ini, "%s/%s", g_root, SAR_INI_NAME);

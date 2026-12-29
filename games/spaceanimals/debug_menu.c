@@ -1,4 +1,5 @@
 #include "debug_menu.h"
+#include "game_language.h"
 #include "ps5host.h"
 #include "render_extent.h"
 #include <pthread.h>
@@ -19,6 +20,7 @@ static atomic_uint requested, revision = 1, painted;
 static atomic_int measured, active_fps = 60, active_height = 1080;
 static atomic_uint pending_output;
 static unsigned output_sequence;
+static int language_save_error;
 static BarrelMode confirmed_output;
 extern void ipc_display_resolution_changed(void) __attribute__((weak));
 /* Older compiled games import this callback. Their global shortcut is retired. */
@@ -180,7 +182,16 @@ static int cycle(int current, const int *choices, int n, int direction) {
 }
 void barrel_native_adjust(unsigned row, int direction) {
     if (row < BrRender || row >= BrRowCount || (direction != -1 && direction != 1)) return;
-    if (row == BrWingmen) {
+    if (row == BrLanguageRow) {
+        pthread_mutex_lock(&lock);
+        int next = ((int)br_language_choice() + BR_LANG_COUNT + direction) % BR_LANG_COUNT;
+        language_save_error = !br_language_save_next(host_data_root(), (unsigned)next);
+        if (language_save_error)
+            host_log("language", "Could not save the new language. Keeping %s", br_languages[br_language_choice()].code);
+        else
+            host_log("language", "Next launch %s, current game %s", br_languages[next].code, br_game_language()->code);
+        pthread_mutex_unlock(&lock);
+    } else if (row == BrWingmen) {
         atomic_fetch_xor(&requested, 1u << BarrelWingmen);
     } else {
         pthread_mutex_lock(&lock);
@@ -223,6 +234,12 @@ const char *barrel_native_caption(unsigned row) {
     if (row < BrRender || row >= BrRowCount) return "";
     if (row == BrWingmen)
         return (barrel_cheat_mask() & (1u << BarrelWingmen)) ? "On" : "Off";
+    if (row == BrLanguageRow) {
+        pthread_mutex_lock(&lock);
+        const char *value = language_save_error ? "Save failed" : br_languages[br_language_choice()].label;
+        pthread_mutex_unlock(&lock);
+        return value;
+    }
     char text[64] = "";
     pthread_mutex_lock(&lock);
     const BarrelMode mode = selected.output;

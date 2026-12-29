@@ -202,19 +202,24 @@ bool prepare(const Backup &backup, const std::string &root, const Progress &prog
              bool use_archive_in_place) {
     error.clear();
     if (backup.fingerprint.size() != 64 || backup.files.empty()) {
-        error = "Select a backup first";
+        error = "No usable game files found";
         return false;
     }
-    int source = open(backup.path.c_str(), O_RDONLY | O_NOFOLLOW);
-    if (source < 0) {
-        error = "Backup is unavailable";
-        return false;
-    }
-    Stream input(fdopen(source, "rb"), std::fclose);
-    if (!input) {
-        close(source);
-        error = "Cannot open backup stream";
-        return false;
+    Stream inputs[] = {Stream(nullptr, std::fclose), Stream(nullptr, std::fclose)};
+    for (size_t i = 0; i < backup.inputs.size(); ++i) {
+        const auto &path = backup.inputs[i].path;
+        if (path.empty()) continue;
+        int source = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+        if (source < 0) {
+            error = "Game or update is unavailable";
+            return false;
+        }
+        inputs[i].reset(fdopen(source, "rb"));
+        if (!inputs[i]) {
+            close(source);
+            error = "Cannot open game files";
+            return false;
+        }
     }
     std::string builds = root + "/build-input", dir = builds + "/" + backup.fingerprint;
     std::string game = dir + "/game", temp_dir = dir + "/partial";
@@ -241,11 +246,18 @@ bool prepare(const Backup &backup, const std::string &root, const Progress &prog
         return false;
     }
 
-    std::vector<uint8_t> in(block), out(block);
+    // The default in-place route verifies a large contiguous archive. Keep
+    // smaller resume boundaries when a raw copy is actually needed.
+    std::vector<uint8_t> in(use_archive_in_place ? 4 * block : block), out(block);
     uint64_t before = 0;
     std::string archive_partial;
     for (size_t i = 0; i < backup.files.size(); ++i) {
         const File &file = backup.files[i];
+        if (file.source >= backup.inputs.size() || !inputs[file.source]) {
+            error = "Missing game file source";
+            return false;
+        }
+        const auto &input = inputs[file.source];
         if (!progress(file.path, before, backup.bytes)) {
             error = "Preparation cancelled";
             return false;
@@ -320,7 +332,12 @@ bool prepare(const Backup &backup, const std::string &root, const Progress &prog
     }
     if (!archive_partial.empty()) {
         const std::string temporary = temp_dir + "/archive.ref.part";
-        const std::string contents = "BRARC1\n" + backup.fingerprint + "\n" + backup.path;
+        const bool split = !backup.inputs[1].path.empty();
+        std::string contents = (split ? "BRARC2\n" : "BRARC1\n") + backup.fingerprint + "\n" + backup.inputs[0].path;
+        if (split) {
+            contents.push_back('\0');
+            contents += backup.inputs[1].path;
+        }
         int fd = open(temporary.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW, 0600);
         if (fd < 0) { error = std::strerror(errno); return false; }
         bool ok = write_block(fd, reinterpret_cast<const uint8_t *>(contents.data()), contents.size());

@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "br_frame_clock.h"
 #include "ps5host.h"
 
 #include <pthread.h>
@@ -110,8 +111,8 @@ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_physical_mu = PTHREAD_MUTEX_INITIALIZER;
 extern uint64_t sar_gpu_discard_physical(uint64_t, uint64_t) __attribute__((weak));
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
-/* Each guest thread can block on one address at a time. The condition follows its
- * slot across handle reuse and is always accessed under g_mu. */
+/* Mutex, condition-key and address waits all belong to one worker. Event
+ * sets and joins still use g_cv and latch delivered events independently. */
 static pthread_cond_t g_address_cv[MAX_OBJ];
 static unsigned char g_address_cv_ready[MAX_OBJ];
 
@@ -124,8 +125,33 @@ static pthread_cond_t *address_condition(Obj *thread) {
     return &g_address_cv[slot];
 }
 
-static void wake_address_thread(Obj *thread) {
+typedef struct {
+    _Alignas(64) unsigned ready;
+    unsigned polling, misses, cooldown;
+    uint64_t signalled_ns;
+} Handoff;
+static Handoff handoffs[MAX_OBJ];
+static struct WorkerStats {
+    uint64_t ns, peak;
+    unsigned waits, fast, slept, ready;
+} handoff_stats;
+
+static uint64_t handoff_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+// Only the worker's own ready word is read without g_mu. Selection and
+// ownership transfer are complete before the worker is notified.
+static void wake_worker(Obj *thread) {
     size_t slot = (size_t)(thread - g_obj);
+    Handoff *h = &handoffs[slot];
+    h->signalled_ns = handoff_now();
+    if (h->polling) {
+        __atomic_store_n(&h->ready, 1u, __ATOMIC_RELEASE);
+        return;
+    }
     if (g_address_cv_ready[slot]) pthread_cond_signal(&g_address_cv[slot]);
     else pthread_cond_broadcast(&g_cv);
 }
@@ -232,7 +258,8 @@ int ipc_tmem_query(uint32_t handle, uint64_t *addr, uint64_t *size) {
 
 /* Virtual display event handles share their signal state with the service. */
 static Sig *g_vblank[2];
-static uint64_t g_vblank_next;
+static uint64_t g_vblank_next, g_vblank_period;
+static int g_vblank_requested;
 uint32_t ipc_display_event(uint32_t session_handle, unsigned slot) {
     uint32_t handle = 0;
     if (slot > 3 || session_handle >= MAX_OBJ) return 0;
@@ -253,6 +280,7 @@ uint32_t ipc_display_event(uint32_t session_handle, unsigned slot) {
                         if (session->display_notes[i] && !(*p)->signaled) mark_event_locked(*p);
                     }
                 }
+                if (slot == 1 || slot == 2) __atomic_store_n(&g_vblank_requested, 1, __ATOMIC_RELEASE);
                 e->sig = *p;
                 ++e->sig->refs;
                 handle = e->handle;
@@ -314,15 +342,18 @@ int ipc_display_take_notes(uint32_t handle, uint32_t out[32]) {
 }
 
 void ipc_display_vblank(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t now = (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+    if (!__atomic_load_n(&g_vblank_requested, __ATOMIC_ACQUIRE)) return;
     extern int barrel_active_fps(void) __attribute__((weak));
-    const uint64_t period = 1000000000u / (barrel_active_fps ? (uint32_t)barrel_active_fps() : 60u);
+    const int fps = barrel_active_fps ? barrel_active_fps() : 60;
+    const uint64_t period = rt_cntfrq() / (fps > 0 ? (uint32_t)fps : 60u);
+    const uint64_t now = rt_cntvct();
     pthread_mutex_lock(&g_mu);
+    if (period != g_vblank_period) {
+        g_vblank_period = period;
+        g_vblank_next = now;
+    }
     if (now >= g_vblank_next && (g_vblank[0] || g_vblank[1])) {
-        if (!g_vblank_next) g_vblank_next = now;
-        g_vblank_next += (1 + (now - g_vblank_next) / period) * period;
+        g_vblank_next = br_next_refresh(now, period);
         int changed = 0;
         for (int i = 0; i < 2; ++i) {
             if (g_vblank[i] && !g_vblank[i]->signaled) {
@@ -538,17 +569,71 @@ static struct timespec deadline_after_ns(int64_t ns) {
     return ts;
 }
 
-static int wait_ns(int64_t ns) {
-    struct timespec ts;
-    if (ns < 0) {
-        pthread_cond_wait(&g_cv, &g_mu);
-        return 1;
+// Called after enqueuing the worker. Return with g_mu held. Very short
+// exchanges can finish before a sleep/wake round trip. Back off on idle
+// queues, and never start a fresh timeout after a wake or a handoff.
+static uint32_t wait_worker(Obj *self, int64_t timeout, const struct timespec *deadline) {
+    if (self->cancel) return KR_CANCELLED;
+    if (timeout == 0) return KR_TIMED_OUT;
+    Handoff *h = &handoffs[self - g_obj];
+    h->signalled_ns = 0;
+    ++handoff_stats.waits;
+    if (h->cooldown) {
+        --h->cooldown;
+    } else if (timeout < 0 || timeout >= 1000000) {
+        h->polling = 1;
+        __atomic_store_n(&h->ready, 0u, __ATOMIC_RELAXED);
+        const uint64_t until = handoff_now() + 40000u;
+        pthread_mutex_unlock(&g_mu);
+        do {
+            for (int i=0; i<32; ++i) {
+                if (__atomic_load_n(&h->ready, __ATOMIC_ACQUIRE)) break;
+#if defined(__x86_64__) || defined(__i386__)
+                __builtin_ia32_pause();
+#endif
+            }
+        } while (!__atomic_load_n(&h->ready, __ATOMIC_ACQUIRE) && handoff_now() < until);
+        pthread_mutex_lock(&g_mu);
+        h->polling = 0;
+        if (self->woken || self->cancel) {
+            ++handoff_stats.fast;
+            h->misses = 0;
+        } else if (++h->misses == 4) {
+            h->misses = 0;
+            h->cooldown = 7;
+        }
     }
-    if (!ns) {
-        return 0;
+    // Recheck after reacquiring g_mu, then let cond_wait release it
+    // atomically. No signal can be lost at the transition to sleep.
+    if (!self->woken && !self->cancel) {
+        ++handoff_stats.slept;
+        pthread_cond_t *cv = address_condition(self);
+        while (!self->woken && !self->cancel) {
+            if (timeout < 0) pthread_cond_wait(cv, &g_mu);
+            else if (pthread_cond_timedwait(cv, &g_mu, deadline) != 0 &&
+                     !self->woken && !self->cancel) return KR_TIMED_OUT;
+        }
     }
-    ts = deadline_after_ns(ns);
-    return pthread_cond_timedwait(&g_cv, &g_mu, &ts) == 0;
+    if (self->cancel) return KR_CANCELLED;
+    if (h->signalled_ns) {
+        uint64_t elapsed = handoff_now() - h->signalled_ns;
+        ++handoff_stats.ready;
+        handoff_stats.ns += elapsed;
+        if (elapsed > handoff_stats.peak) handoff_stats.peak = elapsed;
+    }
+    return 0;
+}
+
+void svc_handoff_window(uint64_t frame) {
+    // Sampling may skip a busy window but must never block the presenter.
+    if (pthread_mutex_trylock(&g_mu) != 0) return;
+    struct WorkerStats s = handoff_stats;
+    handoff_stats = (struct WorkerStats){0};
+    pthread_mutex_unlock(&g_mu);
+    if (frame && s.waits)
+        host_log("handoff", "frame %llu waits %u, fast %u, slept %u, signalled %u, ready to resume mean %.2f us, peak %.2f us",
+                 (unsigned long long)frame, s.waits, s.fast, s.slept, s.ready,
+                 s.ready ? s.ns / 1000.0 / s.ready : 0.0, s.peak / 1000.0);
 }
 
 static void *thread_main(void *arg) {
@@ -846,7 +931,7 @@ static void mutex_unlock(uint64_t addr) {
     store32(addr, next->wait_tag | (more ? HAS_WAITERS : 0));
     next->map_size = 0;
     next->woken = 1;
-    wake_all();
+    wake_worker(next);
 }
 
 static void resume_condition_wait(Obj *thread) {
@@ -859,6 +944,7 @@ static void resume_condition_wait(Obj *thread) {
             }
             thread->map_size = 0;
             thread->woken = 1;
+            wake_worker(thread);
             return;
         }
         if (!cas32(addr, owner, owner | HAS_WAITERS)) {
@@ -1392,7 +1478,7 @@ void svc_dispatch(CPUState *ctx, uint32_t imm, uint64_t pc) {
         }
         t->cancel = 1;
         t->woken = 1;
-        if (t->map_size == 3) wake_address_thread(t);
+        if (t->map_size >= 1 && t->map_size <= 3) wake_worker(t);
         else wake_all();
         pthread_mutex_unlock(&g_mu);
         ctx->x[0] = 0;
@@ -1422,11 +1508,8 @@ void svc_dispatch(CPUState *ctx, uint32_t imm, uint64_t pc) {
         record_wait(self, ctx);
         self->map_addr = addr;
         self->map_size = 1;
-        while (!self->woken && !self->cancel) {
-            wait_ns(-1);
-        }
+        ctx->x[0] = wait_worker(self, -1, NULL);
         self->map_size = 0;
-        ctx->x[0] = self->cancel ? KR_CANCELLED : 0;
         self->cancel = 0;
         pthread_mutex_unlock(&g_mu);
         return;
@@ -1468,19 +1551,7 @@ void svc_dispatch(CPUState *ctx, uint32_t imm, uint64_t pc) {
         self->map_addr = key;
         self->map_size = 2;
         mutex_unlock(maddr);
-        while (!self->woken && !self->cancel) {
-            if (timeout < 0) {
-                pthread_cond_wait(&g_cv, &g_mu);
-            } else if (timeout == 0 || pthread_cond_timedwait(&g_cv, &g_mu, &deadline) != 0) {
-                if (!self->woken) {
-                    result = KR_TIMED_OUT;
-                }
-                break;
-            }
-        }
-        if (self->cancel) {
-            result = KR_CANCELLED;
-        }
+        result = wait_worker(self, timeout, &deadline);
         self->cancel = 0;
         self->map_size = 0;
         if (result) {
@@ -1509,7 +1580,6 @@ void svc_dispatch(CPUState *ctx, uint32_t imm, uint64_t pc) {
         if (limit == n) {
             store32(key, 0);
         }
-        wake_all();
         pthread_mutex_unlock(&g_mu);
         ctx->x[0] = 0;
         return;
@@ -1698,18 +1768,7 @@ void svc_dispatch(CPUState *ctx, uint32_t imm, uint64_t pc) {
             record_wait(self, ctx);
             self->address_wait.mode = type;
             self->address_wait.expected = type == 3 ? ctx->x[2] : (uint32_t)ctx->x[2];
-            pthread_cond_t *condition = address_condition(self);
-            while (!self->woken && !self->cancel) {
-                if (timeout < 0) {
-                    pthread_cond_wait(condition, &g_mu);
-                } else if (pthread_cond_timedwait(condition, &g_mu, &deadline) != 0 && !self->woken) {
-                    result = KR_TIMED_OUT;
-                    break;
-                }
-            }
-            if (self->cancel) {
-                result = KR_CANCELLED;
-            }
+            result = wait_worker(self, timeout, &deadline);
             self->cancel = 0;
             self->map_size = 0;
         }
@@ -1756,7 +1815,7 @@ void svc_dispatch(CPUState *ctx, uint32_t imm, uint64_t pc) {
         for (int i = 0; i < limit; ++i) {
             queued[i]->woken = 1;
             queued[i]->map_size = 0;
-            wake_address_thread(queued[i]);
+            wake_worker(queued[i]);
         }
         pthread_mutex_unlock(&g_mu);
         if (report_first) host_log("sched", "Contended address wake selected by priority and arrival order");

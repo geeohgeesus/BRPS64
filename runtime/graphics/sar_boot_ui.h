@@ -74,6 +74,59 @@ struct Canvas {
     }
 };
 
+inline Color mix(Color a, Color b, unsigned alpha);
+
+inline void copy_frame(Color *dest, uint32_t w, uint32_t h, bool rgba, const Canvas &canvas,
+                       const Color *hd) {
+    const unsigned sw = hd ? 1920u : width, sh = hd ? 1080u : height;
+    // Average the 3:2 footprint at 720p so thin glyphs and rules survive.
+    if (hd && w == 1280 && h == 720) {
+        for (unsigned y = 0; y < h; ++y) {
+            auto src = hd + (y + y/2) * sw;
+            unsigned fy = y & 1 ? 170 : 85;
+            for (unsigned x = 0; x < w; ++x) {
+                unsigned sx = x + x/2, fx = x & 1 ? 170 : 85;
+                Color c = mix(mix(src[sx], src[sx+1], fx),
+                              mix(src[sw+sx], src[sw+sx+1], fx), fy);
+                *dest++ = rgba ? ((c & 0xff00ff00) | ((c >> 16) & 255) | ((c & 255) << 16)) : c;
+            }
+        }
+        return;
+    }
+    uint32_t last_y = ~0u;
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint32_t sy = y * sh / h;
+        auto *row = dest + size_t(y) * w;
+        const Color *src = hd ? hd + sy * sw : canvas.pixels[sy];
+        if (sy == last_y) {
+            std::memcpy(row, row - w, w * sizeof(Color));
+            continue;
+        }
+        if (w == sw && !rgba) {
+            std::memcpy(row, src, w * sizeof(Color));
+        } else {
+            for (uint32_t x = 0; x < w; ++x) {
+                const Color c = src[x * sw / w];
+                row[x] = rgba ? ((c & 0xff00ff00) | ((c >> 16) & 255) | ((c & 255) << 16)) : c;
+            }
+        }
+        last_y = sy;
+    }
+}
+
+// Setup draws run on the same thread that reads and links the game.
+// Skip a redraw if it would have to wait for a busy buffer or display.
+struct ProgressPresent {
+    const bool setup;
+    constexpr ProgressPresent(bool boot_only, SarBootPhase phase)
+        : setup(boot_only && phase == SAR_BOOT_SETUP) {}
+    constexpr uint64_t acquire_timeout() const { return setup ? 0 : UINT64_MAX; }
+    template<class Done>
+    bool ready(bool lost, uint64_t submitted, Done done) const {
+        return !setup || (!lost && (!submitted || done() >= submitted));
+    }
+};
+
 inline int percent(uint64_t done, uint64_t total) {
     if (!total)
         return -1;

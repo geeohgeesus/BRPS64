@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-enum BarrelNativeRow { BrRender = 2, BrOutput, BrRefresh, BrTarget, BrWingmen, BrRowCount };
+enum BarrelNativeRow { BrRender = 2, BrOutput, BrRefresh, BrTarget, BrWingmen, BrLanguageRow, BrRowCount };
 typedef struct { uint32_t width, height, millihertz; } BarrelMode;
 typedef struct { BarrelMode output; int render_height, target_fps; } BarrelDisplay;
 

@@ -1,4 +1,5 @@
 import _brtools
+import brps64_online_labels as online_labels
 import struct
 import json
 
@@ -14,12 +15,14 @@ TABLE = struct.Struct("<IIQQQII")
 RECORD = struct.Struct("<QIIII")
 HEADER = struct.Struct("<8sQII")
 MAGIC = b"BRROWS1\0"
+MENU_REVISION = online_labels.REVISION
 ROWS = (
     ("Infinite Wingman Health", CONTROLS, "Controls_Button_Combos_prefab", 6),
     ("Render Resolution", GAMEPLAY, "options_gameplay_rumble_prefab", 2),
     ("TV Output Resolution", GAMEPLAY, "options_gameplay_camera_rotation", 3),
     ("TV Refresh Rate", GAMEPLAY, "options_gameplay_reticle", 4),
     ("Frame Target", GAMEPLAY, "options_gameplay_focus_fire", 5),
+    ("Language (next launch)", CONTROLS, "Controls_YAxis_prefab", 7),
 )
 
 
@@ -97,7 +100,8 @@ def patch_level(document, sources, panel, start, end):
     layout = target["components"][0]
     if layout.get("layout_type") != "k_vgui_layout_kind_vertical":
         raise ValueError("Unexpected native debug layout")
-    layout.setdefault("inter_item_spacing", {})["y"] = 8.0
+    if panel != "options_gameplay_Panel_Row2":
+        layout.setdefault("inter_item_spacing", {})["y"] = 8.0
     if CYCLE_LEVEL not in document["imports"]:
         document["imports"].append(CYCLE_LEVEL)
     document["segments"][0]["size"] += 8192 * len(additions)
@@ -106,7 +110,7 @@ def patch_level(document, sources, panel, start, end):
 
 
 def make_overlay(archive):
-    wanted = {ARWING, MISSION, CONTROLS, GAMEPLAY}
+    wanted = {ARWING, MISSION, CONTROLS, GAMEPLAY, *online_labels.ASSETS}
     magic, count, str_size = struct.unpack("<4sII", archive.read(0,12))
     if magic != b"VZIP" or count > 1000000 or str_size > 32 << 20:
         raise ValueError("Unexpected native menu asset table")
@@ -127,7 +131,9 @@ def make_overlay(archive):
     edits = {
         ARWING: patch_level(docs[ARWING], docs, "Toggle_Panel_Row2", 0, 1),
         MISSION: patch_level(docs[MISSION], docs, "Sliders_Panel_Row3", 1, 5),
+        GAMEPLAY: patch_level(docs[GAMEPLAY], docs, "options_gameplay_Panel_Row2", 5, 6),
     }
+    edits.update(online_labels.build_edits(docs))
     by_offset = {matches[name][0]: [] for name in edits}
     for i, (_, _, off, _, _, _, _) in enumerate(TABLE.iter_unpack(table)):
         if off in by_offset:
@@ -149,7 +155,7 @@ def make_overlay(archive):
             entry=struct.pack("<QQQI", pos, len(data), len(data), 0)
             ranges.append((12+start,entry,table[start:start+len(entry)]))
     ranges.sort()
-    header=HEADER.pack(MAGIC, archive.size, len(ranges), 1)
+    header=HEADER.pack(MAGIC, archive.size, len(ranges), MENU_REVISION)
     index=bytearray()
     payload=bytearray()
     base=len(header)+len(ranges)*RECORD.size

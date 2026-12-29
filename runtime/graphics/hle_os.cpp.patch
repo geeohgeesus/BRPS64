@@ -9,11 +9,16 @@
  #endif
  
  #include <array>
-@@ -25,8 +25,11 @@
+@@ -25,8 +25,16 @@
  #include <utility>
  #include <mutex>
  #include <unordered_map>
 +#include "sar_parked_tasks.h"
++
++extern "C" BrFlightTimer *barrel_task_timer(void) {
++    auto& w = sar_current_worker();
++    return w.active ? &w.active->flight : &w.root.flight;
++}
  
  namespace hos {
 +bool sar_bind_engine_coroutine(RecompFn);
@@ -21,7 +26,7 @@
  namespace {
  
  struct HFiber {
-@@ -34,14 +37,27 @@
+@@ -34,14 +42,27 @@
      CPUState* ctx = nullptr;   // état CPU invité de la fibre
      uint64_t guest = 0;        // nn::os::FiberType* (0 : contexte d'origine d'un thread)
      uint64_t func = 0, arg = 0, stack = 0, stack_size = 0;
@@ -53,7 +58,7 @@
  
  HFiber* lookup(uint64_t guest) {
      std::lock_guard<std::mutex> lk(g_lk);
-@@ -50,28 +66,39 @@
+@@ -50,28 +71,39 @@
  }
  
  void ensure_thread_fiber(CPUState* ctx) {
@@ -107,7 +112,7 @@
      CPUState* c = f->ctx;
      c->x[0] = f->arg;
      c->sp = (f->stack + f->stack_size) & ~15ull;
-@@ -80,7 +107,7 @@
+@@ -80,7 +112,7 @@
      // la fonction de fibre renvoie la fibre suivante (nullptr : contexte d'origine du thread)
      uint64_t next = c->x[0];
      f->finished = true;
@@ -116,7 +121,7 @@
      if (!n) panic("fiber 0x%llx finished into an unknown fiber 0x%llx", (unsigned long long)f->guest,
                    (unsigned long long)next);
      switch_to(c, n);
-@@ -96,6 +123,7 @@
+@@ -96,6 +128,7 @@
      f->stack = ctx->x[3];
      f->stack_size = ctx->x[4];
      f->ctx = (CPUState*)_aligned_malloc(sizeof(CPUState), 64);
@@ -124,7 +129,7 @@
      memset(f->ctx, 0, sizeof(CPUState));
      f->host = CreateFiberEx(64 << 10, HOST_FIBER_STACK, FIBER_FLAG_FLOAT_SWITCH, fiber_entry, f);
      if (!f->host) panic("CreateFiberEx failed (error %lu)", GetLastError());
-@@ -106,7 +134,7 @@
+@@ -106,7 +139,7 @@
          if (it != g_fibers.end()) old = it->second;
          g_fibers[f->guest] = f;
      }
@@ -133,7 +138,7 @@
          DeleteFiber(old->host);
          _aligned_free(old->ctx);
          delete old;
-@@ -125,7 +153,7 @@
+@@ -125,7 +158,7 @@
          f = it->second;
          g_fibers.erase(it);
      }
@@ -142,7 +147,7 @@
          HLOG("fiber", "FinalizeFiber on the current fiber 0x%llx: skipped", (unsigned long long)g);
          return;
      }
-@@ -136,16 +164,16 @@
+@@ -136,16 +169,16 @@
  
  void switch_fiber(CPUState* ctx) {
      ensure_thread_fiber(ctx);
@@ -162,7 +167,7 @@
  }
  
  // ---------------------------------------------------------------- coroutines du moteur
-@@ -153,7 +181,7 @@
+@@ -153,7 +186,7 @@
  // x29/x30, d15..d8, x28..x19 (0xa0 octets), range sp dans *x0, charge sp depuis *x1, dépile et
  // « revient » (ret) dans l'autre contexte avec x0 = 0. Ici : chaque contexte a sa fibre Windows
  // et son état CPU ; la « poignée » est la valeur de sp rangée dans la case.
@@ -171,7 +176,7 @@
  
  void write_frame(CPUState* c, uint64_t h) {
      uint64_t* q = (uint64_t*)h;
-@@ -175,6 +203,7 @@
+@@ -175,6 +208,7 @@
  
  void WINAPI eng_entry(void* p) {
      HFiber* f = (HFiber*)p;
@@ -179,7 +184,7 @@
      CPUState* c = f->ctx;
      // nouveau contexte préparé par le moteur : « retour » à x30 (trampoline : x0 = x19, br x20)
      call_guest(c, c->x[30]);
-@@ -184,24 +213,55 @@
+@@ -184,24 +218,55 @@
  void eng_jump(CPUState* ctx) {
      ensure_thread_fiber(ctx);
      uint64_t save_slot = ctx->x[0], target_slot = ctx->x[1];
@@ -244,7 +249,7 @@
          memset(t->ctx, 0, sizeof(CPUState));
          read_frame(t->ctx, th);
          t->func = t->ctx->x[30];
-@@ -210,130 +270,23 @@
+@@ -210,130 +275,23 @@
          HDBG("fiber", "new coroutine: stack 0x%llx, resume %s", (unsigned long long)th,
               symbolize(t->func).c_str());
      }

@@ -1,0 +1,13 @@
+# Keep source archives and renderer patches identical on Windows and Linux.
+* text=auto eol=lf
+*.png binary
+*.ttf binary
+
+# The console compiler fingerprints these inputs byte for byte. Preserve
+# their existing line endings so a player update reuses saved CPU work.
+compiler/cc-port.c text eol=crlf
+compiler/sink.py text eol=crlf
+config/console-sdk.json text eol=crlf
+games/spaceanimals/hooks.txt text eol=crlf
+runtime/include/guest_delta.h text eol=crlf
+runtime/setup/direct_target.h text eol=crlf

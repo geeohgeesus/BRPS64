@@ -16,14 +16,18 @@ class Archive:
         self.size = size
         self.start = -1
         self.window = b""
+        self.table = None
 
     def read(self, offset, size):
         if offset < 0 or size < 0 or size > self.size - offset:
             raise ValueError("Asset range falls outside the verified archive")
+        # The menu overlay walks the same index immediately after shader prep.
+        if self.table is not None and offset == 12 and size == len(self.table):
+            return self.table
+        within = offset - self.start
+        if 0 <= within and within + size <= len(self.window):
+            return self.window[within:within + size]
         if size <= 1024:
-            within = offset - self.start
-            if 0 <= within and within + size <= len(self.window):
-                return self.window[within:within + size]
             self.start = offset
             self.window = _brtools.read_archive(offset, min(32768, self.size - offset))
             if len(self.window) < size:
@@ -39,6 +43,7 @@ class Archive:
         if magic != b"VZIP" or count > 1000000 or strings > 32 << 20:
             raise ValueError("Unrecognized asset index")
         data = self.read(12, count * RECORD.size)
+        self.table = data
         start = 12 + len(data) + strings
         if start > self.size:
             raise ValueError("Invalid asset index size")
@@ -53,9 +58,35 @@ class Archive:
             unique.add((offset, packed, length, mode))
         return sorted(unique)
 
-    def starts_with_package(self, entry):
+    def scan_headers(self, entries):
+        """Read nearby headers together, without 32 KiB per isolated asset."""
+        i = 0
+        while i < len(entries):
+            start = entries[i][0]
+            end = start + min(48, entries[i][1])
+            j = i + 1
+            while j < len(entries):
+                offset, packed, _, _ = entries[j]
+                last = offset + min(48, packed)
+                if offset - end > 16384 or last - start > 131072:
+                    break
+                end = max(end, last)
+                j += 1
+            data = _brtools.read_archive(start, end - start)
+            if len(data) != end - start:
+                raise OSError("Short shader header read")
+            self.start, self.window = start, data
+            # Keep the local slice valid even if reading a package replaces the window.
+            for k in range(i, j):
+                entry = entries[k]
+                at = entry[0] - start
+                yield entry, data[at:at + min(48, entry[1])]
+            i = j
+
+    def starts_with_package(self, entry, head=None):
         offset, packed, length, mode = entry
-        head = self.read(offset, min(48, packed))
+        if head is None:
+            head = self.read(offset, min(48, packed))
         if not mode:
             return head[:4] == PACKAGE_MAGIC
         if len(head) < 8:
@@ -137,7 +168,8 @@ def compile_stage(stage):
         return 1
     try:
         source, emitter = glsl.translate(stage)
-    except glsl.Unsupported:
+    except glsl.Unsupported as exc:
+        _brtools.unsupported_shader(stage.hash, stage.kind, str(exc))
         return 0
     return 1 if _brtools.save_shader(stage.hash, stage.kind, source, glsl.metadata(emitter)) else -1
 
@@ -162,10 +194,10 @@ def build(size, game_directory=None):
     entries = archive.entries()
     seen = set()
     success = unsupported = errors = packages = 0
-    for index, entry in enumerate(entries):
+    for index, (entry, header) in enumerate(archive.scan_headers(entries)):
         if index % 128 == 0:
             _brtools.progress("Processing shaders", index, len(entries))
-        if not archive.starts_with_package(entry):
+        if not archive.starts_with_package(entry, header):
             continue
         stage = extract_stage(archive.package(entry))
         if stage is None:

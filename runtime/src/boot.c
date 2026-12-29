@@ -2,6 +2,7 @@
 #include "boot_progress.h"
 #include "ps5host.h"
 #include "ipc_svc.h"
+#include "hid_coop.h"
 
 #include <stdio.h>
 #include <stdatomic.h>
@@ -10,8 +11,6 @@
 #ifdef PS5_TARGET
 int present_init(void);
 void present_frame(void);
-uint32_t ps5_pad_buttons(void);
-void ps5_pad_sticks(uint8_t *lx, uint8_t *ly, uint8_t *rx, uint8_t *ry, uint8_t *l2, uint8_t *r2);
 void ps5_audio_start(void);
 #else
 static int present_init(void) { return 0; }
@@ -257,9 +256,16 @@ void runtime_frame(void) {
 #endif
     gsv_syncpoint_tick();
 #ifdef PS5_TARGET
-    uint8_t lx = 128, ly = 128, rx = 128, ry = 128, l2 = 0, r2 = 0;
-    ps5_pad_sticks(&lx, &ly, &rx, &ry, &l2, &r2);
-    hid_set_ps5(ps5_pad_buttons(), lx, ly, rx, ry, l2, r2);
+    struct hid_pad p[2] = {0};
+    p[0].buttons = ps5_pad_buttons();
+    ps5_pad_sticks(&p[0].lx, &p[0].ly, &p[0].rx, &p[0].ry, &p[0].l2, &p[0].r2);
+    int second = ps5_pad_second(&p[1].buttons, &p[1].lx, &p[1].ly, &p[1].rx, &p[1].ry,
+                                &p[1].l2, &p[1].r2);
+    if (second) {
+        ps5_pad_gravity(0, p[0].gravity);
+        ps5_pad_gravity(1, p[1].gravity);
+    }
+    hid_set_controllers(p, second);
 #endif
     if (g_shell_display) present_frame();
     else sar_boot_tick();

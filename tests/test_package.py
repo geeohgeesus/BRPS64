@@ -123,7 +123,8 @@ class PackageTests(unittest.TestCase):
         self.assertTrue(header.startswith(b"DDS "))
         self.assertEqual(len(header), 148)
         title = load_title()
-        param = render_param({"attribute3": 1, "kernel": {}}, title)
+        param = render_param({"attribute3": 1, "kernel": {}, "contentVersion": "01.000.000"}, title)
+        self.assertEqual(param["contentVersion"], "01.001.000")
         self.assertEqual(param["titleId"], "PPSA96464")
         self.assertEqual(param["conceptId"], "96464")
         self.assertEqual(param["contentId"], "UP9000-PPSA96464_00-PS5SARRECOMP0001")
@@ -165,7 +166,7 @@ class PackageTests(unittest.TestCase):
             )
             self.assertEqual((title_dir / "eboot.bin").read_bytes(), b"EBOOT")
             self.assertEqual((title_dir / "sce_module" / "libc.prx").read_bytes(), b"LIBC")
-            self.assertEqual((title_dir / "sar_data_root.txt").read_text().strip(), "/data/sar-ps5")
+            self.assertEqual((title_dir / "sar_data_root.txt").read_text().strip(), "/data/BRPS64")
             self.assertTrue((title_dir / "sce_sys" / "icon0.png").read_bytes().startswith(b"\x89PNG"))
             first = (title_dir / "sce_sys" / "pic0.dds").read_bytes()
             self.assertTrue(first.startswith(b"DDS "))
@@ -180,7 +181,7 @@ class PackageTests(unittest.TestCase):
             self.assertEqual((data_dir / "game" / "exefs" / "main").read_bytes(), b"kept")
             self.assertIn("debug=1", (data_dir / "sar.ini").read_text())
             self.assertTrue((data_dir / "logs").is_dir())
-            self.assertTrue((data_dir / "saves").is_dir())
+            self.assertTrue((data_dir / "save").is_dir())
 
     def test_wrapper_strips_host_target(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

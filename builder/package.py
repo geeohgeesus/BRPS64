@@ -34,7 +34,8 @@ def render_param(template: dict, title: dict) -> dict:
     }
     param.setdefault("applicationCategoryType", 0)
     param.setdefault("applicationDrmType", "free")
-    param.setdefault("contentVersion", "01.000.000")
+    major, minor, patch = map(int, title["app_version"].split("."))
+    param["contentVersion"] = f"{major:02d}.{minor:03d}.{patch:03d}"
     param.setdefault("masterVersion", "01.00")
     return param
 
@@ -112,7 +113,7 @@ def assemble(
 
     for part in (
         "logs",
-        "saves",
+        "save",
         "mods",
         "shader-cache",
         "mesa-cache",

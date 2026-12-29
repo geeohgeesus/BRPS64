@@ -2,6 +2,7 @@
 #include "ps5host.h"
 #include "runtime.h"
 #include "ipc_svc.h"
+#include "game_language.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +14,63 @@ uint32_t ipc_send_sync_request(CPUState *ctx, uint32_t handle, uint64_t buf, uin
 int ipc_sess_get(uint32_t handle, char *name, size_t name_n, int *domain, uint32_t *group, uint16_t *ptr);
 void svc_dispatch(CPUState *ctx, uint32_t imm, uint64_t pc);
 int test_thread_waits(uint64_t base);
+
+extern uint64_t rt_window_dispatches(void);
+static void dispatch_a(CPUState *ctx) {ctx->x[0]=1;}
+static void dispatch_b(CPUState *ctx) {ctx->x[0]=2;}
+
+static int test_dispatch_index(void) {
+    enum {n = 32768};
+    const uint64_t start = UINT64_C(0x9100000000);
+    uint64_t *addresses = malloc(n*sizeof(*addresses));
+    RecompFn *entries = malloc(n*sizeof(*entries));
+    if (!addresses || !entries) return 0;
+    for (unsigned i=0; i<n; ++i) {
+        addresses[i] = start + (((i*3701u) & (n-1)) * UINT64_C(0x408));
+        entries[i] = i%3 ? dispatch_a : dispatch_b;
+    }
+    rt_register_functions(addresses,entries,n);
+    for (unsigned pass=0; pass<2; ++pass) {
+        if (pass) rt_dispatch_finalize();
+        for (unsigned i=0; i<n; ++i) {
+            if (rt_lookup(addresses[i])!=entries[i] || rt_lookup(addresses[i]+4)!=NULL) return 0;
+        }
+    }
+    rt_trace_thread(1, 1);
+    for (unsigned i = 0; i < n; ++i) {
+        if (rt_lookup(addresses[i])!=entries[i] || rt_lookup(addresses[i])!=entries[i] ||
+            rt_lookup(addresses[i]+4)) return 0;
+    }
+    CPUState cpu = {0};
+    rt_window_dispatches();
+    for (unsigned j=0; j<8192; ++j) {
+        unsigned k = (j*6781u) % n;
+        if (j % 2) rt_call(&cpu, addresses[k]);
+        else rt_tailcall(&cpu, addresses[k]);
+        if (cpu.x[0] != (k%3 ? 1u : 2u) || cpu.pc != addresses[k] || host_guest_pc() != addresses[k])
+            return 0;
+    }
+    if (rt_window_dispatches() != 8192) return 0;
+    host_set_guest_pc(addresses[1]);
+    host_set_guest_pc(addresses[2]);
+    if (host_guest_pc() != addresses[2]) return 0;
+    if (rt_lookup(addresses[1])!=dispatch_a) return 0;
+    rt_trace_thread(62, 2);
+    if (rt_lookup(addresses[1])!=dispatch_a) return 0;
+    // Re-registering must invalidate the old index and keep the last entry.
+    RecompFn replacement = dispatch_b;
+    rt_register_functions(addresses+1,&replacement,1);
+    if (rt_lookup(addresses[1])!=dispatch_b) return 0;
+    rt_dispatch_finalize();
+    rt_dispatch_finalize();
+    int ok=rt_lookup(addresses[1])==dispatch_b && rt_lookup(addresses[2])==dispatch_a &&
+           !rt_lookup(UINT64_MAX) && !rt_lookup(addresses[n-1]+1);
+    rt_trace_thread(1, 1);
+    if (rt_lookup(addresses[1])!=dispatch_b) return 0;
+    rt_trace_thread(64, 0);
+    free(entries); free(addresses);
+    return ok;
+}
 
 static int write_file(const char *path, const char *text) {
     FILE *fp = fopen(path, "wb");
@@ -189,6 +247,41 @@ static int physical_backing_regression(void) {
     return 0;
 }
 
+static int test_languages(const char *root) {
+    static const char codes[BR_LANG_COUNT][8] = {
+        "ja", "ja", "en-US", "en-GB", "fr", "fr-CA", "de", "it", "es",
+        "es-419", "nl", "pt", "pt-BR", "ru", "ko", "zh-Hans", "zh-Hant"
+    };
+    for (unsigned i = 0; i < BR_LANG_COUNT; ++i) {
+        if (!br_language_select(root, i, 1) || !br_language_load(root, 0) ||
+            br_language_choice() != i) return 1;
+        IpcCall msg = {.svc = "am:IApplicationFunctions", .cmd = 21};
+        ipc_svc_call(&msg);
+        if (!msg.ok || msg.result || msg.raw_n != 8 || memcmp(msg.raw, codes[i], 8)) return 2;
+    }
+    return 0;
+}
+
+extern int brps64_current_menu(const char *rows, uint64_t archive_size);
+
+static int test_menu_update(const char *file) {
+    // A text-only change updates the overlay without triggering a game relink.
+    uint8_t header[24] = "BRROWS1";
+    header[8] = 64;
+    header[16] = 1;
+    for (unsigned revision = 1; revision <= 3; ++revision) {
+        header[20] = (uint8_t)revision;
+        FILE *fp = fopen(file, "wb");
+        if (!fp) return 0;
+        size_t n = fwrite(header, 1, sizeof header, fp);
+        if (fclose(fp) || n != sizeof header) return 0;
+        if (brps64_current_menu(file, 0) != (revision >= 2) ||
+            brps64_current_menu(file, 64) != (revision == 3) ||
+            brps64_current_menu(file, 65)) return 0;
+    }
+    return remove(file) == 0;
+}
+
 int main(void) {
     char tmpl[] = "/tmp/sar-rt-XXXXXX";
     char *root = mkdtemp(tmpl);
@@ -201,6 +294,8 @@ int main(void) {
     if (!root) {
         return 1;
     }
+    snprintf(path, sizeof path, "%s/overlay-check", root);
+    if (!test_menu_update(path)) return 1;
     snprintf(game, sizeof game, "%s/game", root);
     snprintf(rom, sizeof rom, "%s/romfs", game);
     mkdir(game, 0777);
@@ -211,7 +306,12 @@ int main(void) {
     }
     for (unsigned i = 0; i < 4; ++i) {
         snprintf(path, sizeof path, "%s/resource-%u", rom, i);
-        if (write_file(path, "asset") != 0) return 2;
+        if (i==3) {
+            FILE *asset=fopen(path,"wb");
+            if (!asset) return 2;
+            for (unsigned k=0;k<300013;k++) if (fputc((k*31u+k/4093u)&255,asset)==EOF) return 2;
+            if (fclose(asset)) return 2;
+        } else if (write_file(path, "asset") != 0) return 2;
     }
     snprintf(path, sizeof path, "%s/.nrr", rom);
     mkdir(path, 0777);
@@ -235,6 +335,7 @@ int main(void) {
     setenv("SAR_FORCE_RELOCATE", "1", 1);
     setenv("SAR_COMMIT_BUDGET", "1048576", 1);
     host_boot(0, NULL);
+    if (test_languages(root)) return 91;
     if (runtime_boot() != 0 || !runtime_selftest_ok()) {
         fprintf(stderr, "selftest failed\n");
         return 3;
@@ -323,6 +424,29 @@ int main(void) {
             fprintf(stderr, "IStorage header read result=0x%x ok=%d\n", call.result, call.ok);
             return 14;
         }
+        // Unaligned read across a 256 KiB boundary. Clamp the request to
+        // the descriptor and check both guard bytes and every payload byte.
+        const uint64_t buffer=page+0x300000;
+        uint64_t data_offset=0, length=0;
+        int is_directory=1;
+        if (fs_romfs_find("resource-3",&is_directory,&data_offset,&length) || is_directory ||
+            length!=300013 || guest_commit(buffer,327680)) return 94;
+        uint8_t *large=guest_ptr(buffer);
+        memset(large,0xc5,327680);
+        off=data_offset+3;
+        sz=length;
+        memcpy(in,&off,8);
+        memcpy(in+8,&sz,8);
+        call.b_addr=buffer+1;
+        call.b_sz=length-3;
+        call.ok=0;
+        ipc_svc_call(&call);
+        if (!call.ok || call.result || large[0]!=0xc5 || large[1+length-3]!=0xc5) return 95;
+        for (unsigned k=3;k<length;k++) if (large[1+k-3]!=((k*31u+k/4093u)&255)) return 96;
+        call.b_addr=buffer+327680-16;
+        call.ok=0;
+        ipc_svc_call(&call);
+        if (!call.ok || call.result!=(2u | (3005u << 9)) || large[327679]!=0xc5) return 97;
         off = fs_romfs_size();
         sz = 16;
         memcpy(in, &off, 8);
@@ -794,6 +918,7 @@ int main(void) {
     }
     int physical = physical_backing_regression();
     if (physical) { fprintf(stderr, "Physical backing regression %d\n", physical); return 65; }
+    if (!test_dispatch_index()) return 66;
     printf("SELFTEST ok delta=0x%llx heap=%llu\n", (unsigned long long)guest_memory_delta(),
            (unsigned long long)guest_heap_size());
     return 0;

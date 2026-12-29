@@ -15,7 +15,7 @@ ASSETS = Path(__file__).resolve().parents[1] / "artwork"
 def write_icon(path: Path, size: int = 512) -> None:
     from PIL import Image, ImageOps
 
-    with Image.open(ASSETS / "barrel-roll.png") as source:
+    with Image.open(ASSETS / "barrel-roll-stars.png") as source:
         icon = ImageOps.fit(source.convert("RGB"), (size, size), Image.Resampling.LANCZOS)
         icon.save(path, format="PNG")
 

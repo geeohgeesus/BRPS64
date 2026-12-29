@@ -8,6 +8,8 @@ import struct
 import uuid
 import zlib
 
+from builder import online_labels
+
 ARWING = "5c5397789b00baed"
 MISSION = "979e9a3d796a3a78"
 CONTROLS = "fb967c0b787c1e70"
@@ -20,12 +22,14 @@ TABLE = struct.Struct("<IIQQQII")
 RECORD = struct.Struct("<QIIII")
 HEADER = struct.Struct("<8sQII")
 MAGIC = b"BRROWS1\0"
+MENU_REVISION = online_labels.REVISION
 ROWS = (
     ("Infinite Wingman Health", CONTROLS, "Controls_Button_Combos_prefab", 6),
     ("Render Resolution", GAMEPLAY, "options_gameplay_rumble_prefab", 2),
     ("TV Output Resolution", GAMEPLAY, "options_gameplay_camera_rotation", 3),
     ("TV Refresh Rate", GAMEPLAY, "options_gameplay_reticle", 4),
     ("Frame Target", GAMEPLAY, "options_gameplay_focus_fire", 5),
+    ("Language (next launch)", CONTROLS, "Controls_YAxis_prefab", 7),
 )
 
 
@@ -145,7 +149,8 @@ def patch_level(document, sources, panel, start, end):
     layout = target["components"][0]
     if layout.get("layout_type") != "k_vgui_layout_kind_vertical":
         raise ValueError("Unexpected native debug layout")
-    layout.setdefault("inter_item_spacing", {})["y"] = 8.0
+    if panel != "options_gameplay_Panel_Row2":
+        layout.setdefault("inter_item_spacing", {})["y"] = 8.0
     if CYCLE_LEVEL not in document["imports"]:
         document["imports"].append(CYCLE_LEVEL)
     document["segments"][0]["size"] += 8192 * len(additions)
@@ -153,7 +158,7 @@ def patch_level(document, sources, panel, start, end):
 
 
 def write_overlay(archive: Path, destination: Path):
-    wanted = (ARWING, MISSION, CONTROLS, GAMEPLAY)
+    wanted = (ARWING, MISSION, CONTROLS, GAMEPLAY, *online_labels.ASSETS)
     with archive.open("rb") as src:
         magic, count, string_size = struct.unpack("<4sII", src.read(12))
         if magic != b"VZIP" or count > 1000000 or string_size > 32 * 1024 * 1024:
@@ -173,7 +178,9 @@ def write_overlay(archive: Path, destination: Path):
             src.seek(offset)
             documents[name] = json.loads(unpack(src.read(packed), size, mode))
         edits = {ARWING: patch_level(documents[ARWING], documents, "Toggle_Panel_Row2", 0, 1),
-                 MISSION: patch_level(documents[MISSION], documents, "Sliders_Panel_Row3", 1, 5)}
+                 MISSION: patch_level(documents[MISSION], documents, "Sliders_Panel_Row3", 1, 5),
+                 GAMEPLAY: patch_level(documents[GAMEPLAY], documents, "options_gameplay_Panel_Row2", 5, 6)}
+        edits.update(online_labels.build_edits(documents))
         base_size = archive.stat().st_size
         tail = base_size
         ranges = []
@@ -199,7 +206,7 @@ def write_overlay(archive: Path, destination: Path):
                 start = TABLE.size * i + 8
                 ranges.append((pos_in_index, new_fields, table[start:start+len(new_fields)]))
         ranges.sort()
-    header = HEADER.pack(MAGIC, base_size, len(ranges), 1)
+    header = HEADER.pack(MAGIC, base_size, len(ranges), MENU_REVISION)
     directory = bytearray()
     payload = bytearray()
     offset = len(header) + len(ranges) * RECORD.size

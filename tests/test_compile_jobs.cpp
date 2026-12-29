@@ -14,7 +14,7 @@ struct Trial {
     std::string error_path;
     bool heavy = false;
 };
-static int compile(const std::string &path, const char *source, size_t size, size_t &bytes, void *raw) {
+static int compile(size_t, const std::string &path, const char *source, size_t size, size_t &bytes, void *raw) {
     auto &t = *static_cast<Trial *>(raw);
     unsigned running = ++t.running;
     unsigned peak = t.peak.load();

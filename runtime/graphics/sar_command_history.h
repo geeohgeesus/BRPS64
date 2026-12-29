@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -9,6 +10,8 @@
 #include <iterator>
 #include <list>
 #include <memory>
+#include <mutex>
+#include <pthread.h>
 #include <unordered_map>
 #include <vector>
 
@@ -49,19 +52,49 @@ struct CommandPage {
 
 // Keep the original 4096 handles, including handles the game submits more than once.
 // Only a small window needs the expanded vectors used by the CPU and GPU workers.
-// All access to the history is serialized by the caller's existing mutex.
-template<class Op>
+// The publisher and submitters hold the same mutex for metadata. The optional
+// worker only reads immutable lists outside that lock. Its mutex must outlive us.
+template<class Op, int Fence = -1>
 class CommandHistory {
 public:
     using List = std::shared_ptr<CommandList<Op>>;
-    explicit CommandHistory(size_t budget = 6u << 20) : budget(budget) {}
+    explicit CommandHistory(size_t budget = 6u << 20, std::mutex* publisher = nullptr,
+                            size_t slack = 4u << 20)
+        : budget(budget), publisher(publisher), slack(slack) {}
+    ~CommandHistory() {
+        if (!started) return;
+        {
+            std::lock_guard<std::mutex> lk(*publisher);
+            stopping = true;
+        }
+        work.notify_one();
+        pthread_join(worker, nullptr);
+    }
     CommandHistory(const CommandHistory&) = delete;
     CommandHistory& operator=(const CommandHistory&) = delete;
 
-    void record(uint64_t handle, List list) {
+    // Finish a private recording before entering the publication lock.
+    static size_t prepare(const List& list) {
         // Account for the partial block at the end of each hot deque as well.
         size_t heap = list->size() * sizeof(Op) + CommandBlockPool::block_bytes;
-        for (const auto& op : *list) heap += op.blob.capacity();
+        // Already walking this list for memory accounting. Capture fence
+        // dependencies here so the game thread never scans the list again.
+        list->fences.clear();
+        for (const auto& op : *list) {
+            heap += op.blob.capacity();
+            if constexpr (Fence >= 0)
+                if (static_cast<int>(op.t) == Fence && op.a[0]) list->fences.push_back(op.a[0]);
+        }
+        heap += list->fences.capacity() * sizeof(uint64_t);
+        return heap;
+    }
+
+    void record(uint64_t handle, List list) {
+        const auto heap = prepare(list);
+        publish(handle, std::move(list), heap);
+    }
+
+    void publish(uint64_t handle, List list, size_t heap) {
         entries.emplace_back();
         auto added = std::prev(entries.end());
         added->handle = handle;
@@ -79,13 +112,24 @@ public:
             index.erase(oldest->handle);
             entries.erase(oldest);
         }
-        while (hot_bytes > budget && first_hot != entries.end()) {
-            if (!pack(*first_hot)) {
-                ++allocation_failures;
-                break; // The original list is still valid and can be submitted.
-            }
-            ++first_hot;
+        if (hot_bytes <= budget) return;
+        if (publisher && !started && !disabled) {
+            started = pthread_create(&worker, nullptr, &run, this) == 0;
+            disabled = !started;
         }
+        // Bound the extra working set even if the worker cannot keep up.
+        // Never wait on the worker or drop an unsubmitted command handle.
+        const bool async = started && !disabled;
+        while (hot_bytes > budget && hot_bytes - budget > (async ? slack : 0)) {
+            Packed packed;
+            if (!encode_list(*first_hot->hot, current, packed)) {
+                ++allocation_failures;
+                break;
+            }
+            retire(std::move(packed));
+            ++foreground;
+        }
+        if (async && hot_bytes > budget) work.notify_one();
     }
 
     List submit(uint64_t handle) {
@@ -130,6 +174,8 @@ public:
                 op.blob.assign(src, src + bytes);
                 src += bytes;
             }
+            if constexpr (Fence >= 0)
+                if (static_cast<int>(op.t) == Fence && op.a[0]) list->fences.push_back(op.a[0]);
             previous = &op;
         }
         e.live = list;
@@ -143,15 +189,20 @@ public:
     uint64_t missed_count() const { return misses; }
     uint64_t failed_count() const { return allocation_failures; }
     size_t count() const { return entries.size(); }
+    uint64_t background_count() const { return background; }
+    uint64_t foreground_count() const { return foreground; }
 
 private:
-    struct Entry {
-        uint64_t handle = 0;
-        size_t count = 0, heap = 0, packed = 0;
-        List hot;
-        std::weak_ptr<CommandList<Op>> live;
+    struct Packed {
         std::shared_ptr<CommandPage> page;
         unsigned char* start = nullptr;
+        size_t packed = 0;
+    };
+    struct Entry : Packed {
+        uint64_t handle = 0;
+        size_t count = 0, heap = 0;
+        List hot;
+        std::weak_ptr<CommandList<Op>> live;
     };
 
     static void put(unsigned char*& dst, const void* src, size_t n) {
@@ -175,11 +226,11 @@ private:
         return zero;
     }
 
-    static size_t encode(const CommandList<Op>& ops, unsigned char* dst) {
+    static size_t encode(const CommandList<Op>& ops, unsigned char* dst, size_t available) {
         Prior prior{};
         size_t total = 0;
         auto emit = [&](const void* data, size_t bytes) {
-            if (dst) put(dst, data, bytes);
+            if (total <= available && bytes <= available - total) put(dst, data, bytes);
             total += bytes;
         };
         for (const auto& op : ops) {
@@ -224,29 +275,86 @@ private:
         return total;
     }
 
-    bool pack(Entry& e) {
-        if (!e.hot->empty()) {
-            if (!e.packed) e.packed = encode(*e.hot, nullptr);
-            constexpr size_t page_size = 4u << 20;
-            if (!current || e.packed > current->size - current->used) {
-                auto next = CommandPage::allocate(std::max(page_size, e.packed));
-                if (!next && e.packed < page_size) next = CommandPage::allocate(e.packed);
-                if (!next) return false;
-                current = std::move(next);
-            }
-            e.page = current;
-            e.start = current->data + current->used;
-            current->used += e.packed;
-            encode(*e.hot, e.start);
+    static bool encode_list(const CommandList<Op>& ops, std::shared_ptr<CommandPage>& page,
+                            Packed& out) {
+        if (ops.empty()) return true;
+        constexpr size_t page_size = 4u << 20;
+        if (!page) page = CommandPage::allocate(page_size);
+        // Write straight into unused space. Only a page crossing needs a
+        // second pass. The old page's committed bytes never change.
+        const size_t available = page ? page->size - page->used : 0;
+        out.packed = encode(ops, page ? page->data + page->used : nullptr, available);
+        if (out.packed > available) {
+            auto next = CommandPage::allocate(std::max(page_size, out.packed));
+            if (!next && out.packed < page_size) next = CommandPage::allocate(out.packed);
+            if (!next) return false;
+            page = std::move(next);
+            encode(ops, page->data, page->size);
         }
+        out.page = page;
+        out.start = page->data + page->used;
+        page->used += out.packed;
+        return true;
+    }
+
+    void retire(Packed packed) {
+        Entry& e = *first_hot++;
+        static_cast<Packed&>(e) = std::move(packed);
         e.live = e.hot;
         e.hot.reset();
         hot_bytes -= e.heap;
         packed_bytes += e.packed;
-        return true;
+    }
+
+    static void* run(void* self) {
+        static_cast<CommandHistory*>(self)->archive();
+        return nullptr;
+    }
+
+    void archive() {
+        // Separate append cursors let a foreground fallback make progress
+        // without racing the worker or moving submitted list storage.
+        std::shared_ptr<CommandPage> page;
+        for (;;) {
+            List list;
+            uint64_t handle;
+            {
+                std::unique_lock<std::mutex> lk(*publisher);
+                work.wait(lk, [&] { return stopping || hot_bytes > budget; });
+                if (stopping) return;
+                handle = first_hot->handle;
+                list = first_hot->hot;
+            }
+            Packed packed;
+            const bool ok = encode_list(*list, page, packed);
+            {
+                std::lock_guard<std::mutex> lk(*publisher);
+                if (stopping) return;
+                if (!ok) {
+                    ++allocation_failures;
+                    disabled = true;
+                    return;
+                }
+                // It may have expired or been packed on the calling thread.
+                // Never keep an iterator across an unlocked interval.
+                if (first_hot != entries.end() && first_hot->handle == handle && first_hot->hot == list) {
+                    retire(std::move(packed));
+                    ++background;
+                } else {
+                    if (packed.page) page->used -= packed.packed;
+                }
+            }
+            // Release the recording's blocks and payloads outside the lock.
+        }
     }
 
     const size_t budget;
+    std::mutex* const publisher;
+    const size_t slack;
+    std::condition_variable work;
+    pthread_t worker{};
+    bool started = false, disabled = false, stopping = false;
+    uint64_t foreground = 0, background = 0;
     std::list<Entry> entries;
     typename std::list<Entry>::iterator first_hot = entries.end();
     std::unordered_map<uint64_t, typename std::list<Entry>::iterator> index;

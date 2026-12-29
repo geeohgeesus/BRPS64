@@ -3,6 +3,8 @@
  * A service upstream does not register stays unknown. A command a registered
  * service does not implement leaves ok=0 so the caller can log UNSUPPORTED. */
 #include "ipc_svc.h"
+#include "game_language.h"
+#include "hid_coop.h"
 #include "ps5host.h"
 #include "runtime.h"
 #include "boot_progress.h"
@@ -537,8 +539,12 @@ static int svc_am(IpcCall *c) {
             break;
         case 20: case 25: push_u64(c, 0); c->ok = 1; break;
         case 21: {
-            char code[8] = "en";
-            push(c, code, 8);
+            /* GetDesiredLanguage uses a fixed eight-byte, zero-padded code. */
+            const BrLanguage *language = br_game_language();
+            push(c, language->code, sizeof language->code);
+            static atomic_flag reported = ATOMIC_FLAG_INIT;
+            if (!atomic_flag_test_and_set(&reported))
+                host_log("language", "GetDesiredLanguage returned %s", language->code);
             c->ok = 1;
             break;
         }
@@ -1114,6 +1120,26 @@ static int svc_hid(IpcCall *c) {
         c->ok = copy_event(c, 0);
         return 1;
     }
+    if (named(c, "hid")) {
+        switch (c->cmd) {
+        case 100:
+            if (c->in_n >= 4) hid_set_styles(arg32(c, 0));
+            c->ok = 1;
+            return 1;
+        case 101:
+            push_u64(c, hid_get_styles());
+            c->ok = 1;
+            return 1;
+        case 120:
+            if (c->in_n >= 12) hid_set_hold(arg32(c, 8));
+            c->ok = 1;
+            return 1;
+        case 121:
+            push_u64(c, hid_get_hold());
+            c->ok = 1;
+            return 1;
+        }
+    }
     if (c->cmd == 200) {
         uint32_t h = arg32(c, 0);
         uint32_t info[2] = {1, ((h >> 16) & 0xff) == 1 ? 2u : 1u};
@@ -1287,42 +1313,45 @@ static int svc_fs(IpcCall *c) {
             uint64_t off = arg64(c, 0);
             uint64_t sz = arg64(c, 8);
             uint64_t total = fs_romfs_size();
-            uint8_t tmp[0x1000];
+            // Read directly into the committed output. A transfer can cross
+            // archive extents, virtual padding and menu overlays, so consume
+            // the actual byte count and bound each call independently.
             uint64_t done = 0;
-            static int logged;
-            if (c->b_sz && sz > c->b_sz) {
-                sz = c->b_sz;
-            }
-            if (sz && (off >= total || sz > total - off)) {
+            static atomic_uint logged;
+            if (c->b_sz && sz > c->b_sz) sz = c->b_sz;
+            uint8_t *dst = sz ? guest_ptr(c->b_addr) : NULL;
+            if (sz && (off >= total || sz > total - off || !dst || !guest_range_committed(c->b_addr, sz))) {
                 host_log_sync("fs", "IStorage Read out of range off=0x%llx size=0x%llx storage=0x%llx",
                               (unsigned long long)off, (unsigned long long)sz, (unsigned long long)total);
                 c->result = FS_OUT_OF_RANGE;
                 c->ok = 1;
                 return 1;
             }
+            const uint64_t start = sz >= 65536 ? rt_cntvct() : 0;
+            unsigned blocks = 0;
             while (done < sz) {
-                uint32_t n = (uint32_t)((sz - done) > sizeof tmp ? sizeof tmp : (sz - done));
-                int got = fs_romfs_read(off + done, tmp, n);
-                if (got < 0) {
+                const uint32_t limit = 256u << 10;
+                uint32_t n = (uint32_t)((sz - done) > limit ? limit : (sz - done));
+                int got = fs_romfs_read(off + done, dst + done, n);
+                if (got <= 0 || (uint32_t)got > n) {
                     host_log_sync("fs", "IStorage Read failed off=0x%llx size=0x%llx at +0x%llx",
                                   (unsigned long long)off, (unsigned long long)sz, (unsigned long long)done);
                     c->result = FS_OUT_OF_RANGE;
                     break;
                 }
-                if (got == 0) {
-                    break;
-                }
-                gwrite(c->b_addr + done, tmp, (size_t)got);
+                ++blocks;
                 done += (uint64_t)got;
             }
-            if (c->result == 0 && (logged < 4 || sz >= 0x100000ull)) {
-                host_log_sync("fs", "IStorage Read off=0x%llx size=0x%llx copied=%llu", (unsigned long long)off,
-                              (unsigned long long)sz, (unsigned long long)done);
-                logged++;
+            const uint64_t ticks = start ? rt_cntvct() - start : 0;
+            // Never force a log fsync on the asset loading thread for success.
+            if (c->result == 0 && (sz >= 0x100000ull || ticks >= rt_cntfrq()/120 ||
+                (atomic_load_explicit(&logged,memory_order_relaxed) < 4 &&
+                 atomic_fetch_add_explicit(&logged,1,memory_order_relaxed) < 4))) {
+                host_log("fs", "IStorage Read off=0x%llx size=0x%llx copied=%llu blocks=%u elapsed=%.3f ms",
+                         (unsigned long long)off, (unsigned long long)sz, (unsigned long long)done,
+                         blocks, (double)ticks * 1000. / rt_cntfrq());
             }
-            if (c->result == 0) {
-                c->ok = 1;
-            }
+            c->ok = 1;
         } else if (c->cmd == 4) {
             push_u64(c, fs_romfs_size());
             c->ok = 1;
@@ -1806,7 +1835,7 @@ static uint32_t g_ev_req;
 static uint32_t g_ev_done;
 static uint32_t g_sync_clock;
 static uint64_t g_sync_prev[192];
-static int g_sync_thread;
+static atomic_int g_sync_thread;
 
 void gsv_syncpoint_tick(void) {
     __atomic_fetch_add(&g_sync_clock, 1, __ATOMIC_RELAXED);
@@ -1875,6 +1904,9 @@ static void *gsv_sync_thread(void *arg) {
         ts.tv_sec = 0;
         ts.tv_nsec = 1000000L;
         nanosleep(&ts, NULL);
+        // The controller loop polls about every 16 ms. Waiting for that loop
+        // alone can postpone an event by another complete refresh interval.
+        ipc_display_vblank();
         gsv_poll_slots();
         if (!g_sync_bound || !rw || !ro) {
             continue;
@@ -1917,15 +1949,15 @@ static void *gsv_sync_thread(void *arg) {
 
 static void gsv_sync_start(void) {
     pthread_t th;
-    if (g_sync_thread) {
+    if (atomic_exchange(&g_sync_thread, 1)) {
         return;
     }
     if (pthread_create(&th, NULL, gsv_sync_thread, NULL) != 0) {
+        atomic_store(&g_sync_thread, 0);
         host_log_sync("gsv", "syncpoint thread failed to start");
         return;
     }
     pthread_detach(th);
-    g_sync_thread = 1;
 }
 
 static void gsv_two_zeros(IpcCall *c, uint32_t result) {
@@ -2529,6 +2561,7 @@ static int svc_vi2(IpcCall *c) {
     case 32: {
         unsigned slot = c->cmd == 11 ? 0u : c->cmd - 30u;
         uint32_t event = ipc_display_event(c->session, slot);
+        if (event && slot) gsv_sync_start();
         c->move_h[c->nmove++] = event;
         if (!event) c->result = MR(1, 103);
         break;

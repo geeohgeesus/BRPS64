@@ -28,7 +28,7 @@ struct CompiledUnit {
 
 class CompileStream {
 public:
-    using Compiler = int (*)(const std::string &, const char *, size_t, size_t &, void *);
+    using Compiler = int (*)(size_t, const std::string &, const char *, size_t, size_t &, void *);
     using Tick = bool (*)(size_t, size_t, void *);
     CompileStream() = default;
     CompileStream(const CompileStream &) = delete;
@@ -56,19 +56,37 @@ public:
         return static_cast<unsigned>(threads_.size());
     }
 
+    // The producer alone adds results. Workers only complete existing slots.
+    size_t done() {
+        std::lock_guard<std::mutex> guard(lock_);
+        return threads_.empty() ? results_.size() : finished_;
+    }
+    size_t next_slot() {
+        std::lock_guard<std::mutex> guard(lock_);
+        return results_.size();
+    }
+
+    int reuse(const std::string &path, size_t bytes) {
+        std::lock_guard<std::mutex> guard(lock_);
+        if (failure_) return failure_;
+        results_.push_back({path+".o", bytes});
+        ++finished_;
+        return 0;
+    }
+
     int submit(const std::string &path, const char *data, size_t size, Tick tick) {
         if (!size || size > (192u << 20)) return -2;
         if (threads_.empty()) {
             size_t bytes = 0;
             if (!tick(results_.size(), results_.size()+1, context_)) return -1;
-            int rc = compile_(path, data, size, bytes, context_);
+            int rc = compile_(results_.size(), path, data, size, bytes, context_);
             if (!rc) results_.push_back({path+".o", bytes});
             return rc;
         }
         std::unique_lock<std::mutex> guard(lock_);
         while (!failure_ && (pending_.size() >= 2 * slots_ ||
                (!pending_.empty() && pending_bytes_ + size > (16u << 20)))) {
-            if (!poll(guard, tick)) return failure_;
+            if (!poll(guard, tick, size)) return failure_;
         }
         if (failure_) return failure_;
         const size_t index = results_.size();
@@ -106,10 +124,14 @@ public:
 private:
     struct Work { size_t index; std::string path, source; unsigned weight; };
     unsigned weight(size_t length) const {
-        if (length > (4u << 20)) return slots_;
+        // Slots reserve 512 MiB each. Scale the reservation without turning a
+        // single medium-large unit into a barrier on a 12-worker console.
+        if (length > (16u << 20)) return slots_;
+        if (length > (8u << 20)) return std::min(slots_, 8u);
+        if (length > (4u << 20)) return std::min(slots_, 4u);
         return std::min(slots_, length > (1u << 20) ? 2u : 1u);
     }
-    bool poll(std::unique_lock<std::mutex> &guard, Tick tick) {
+    bool poll(std::unique_lock<std::mutex> &guard, Tick tick, size_t incoming = 0) {
         const size_t finished = finished_, total = results_.size();
         guard.unlock();
         const bool keep = tick(finished,total,context_);
@@ -119,7 +141,14 @@ private:
             changed_.notify_all();
             return false;
         }
-        changed_.wait_for(guard,std::chrono::milliseconds(75));
+        // Workers can finish while the producer is drawing the loading UI.
+        // Recheck the condition here so a missed wakeup cannot stall the queue.
+        changed_.wait_for(guard, std::chrono::milliseconds(75), [&] {
+            if (failure_) return true;
+            if (!incoming) return finished_ != finished;
+            return pending_.size() < 2 * slots_ &&
+                   (pending_.empty() || pending_bytes_ + incoming <= (16u << 20));
+        });
         return !failure_;
     }
     static void *thread_entry(void *self) {
@@ -129,19 +158,25 @@ private:
     void run() {
         std::unique_lock<std::mutex> guard(lock_);
         for (;;) {
+            size_t take = 0;
             changed_.wait(guard, [&] {
-                return failure_ || (closing_ && pending_.empty()) ||
-                       (!pending_.empty() && active_weight_ + pending_.front().weight <= slots_);
+                if (failure_ || (closing_ && pending_.empty())) return true;
+                // Bound overtaking so the next heavy job cannot starve.
+                size_t scan = bypass_ < slots_ ? pending_.size() : std::min<size_t>(1, pending_.size());
+                for (take = 0; take < scan; ++take)
+                    if (active_weight_ + pending_[take].weight <= slots_) return true;
+                return false;
             });
             if (failure_ || pending_.empty()) return;
-            Work job = std::move(pending_.front());
-            pending_.pop_front();
+            Work job = std::move(pending_[take]);
+            pending_.erase(pending_.begin() + take);
+            bypass_ = take ? bypass_ + 1 : 0;
             pending_bytes_ -= job.source.size();
             active_weight_ += job.weight;
             changed_.notify_all();
             guard.unlock();
             size_t bytes = 0;
-            int status = compile_(job.path,job.source.data(),job.source.size(),bytes,context_);
+            int status = compile_(job.index,job.path,job.source.data(),job.source.size(),bytes,context_);
             guard.lock();
             active_weight_ -= job.weight;
             if (status) {
@@ -165,7 +200,7 @@ private:
     std::mutex lock_;
     std::condition_variable changed_;
     size_t pending_bytes_ = 0, finished_ = 0;
-    unsigned slots_ = 1, active_weight_ = 0;
+    unsigned slots_ = 1, active_weight_ = 0, bypass_ = 0;
     int failure_ = 0;
     bool closing_ = false;
 };

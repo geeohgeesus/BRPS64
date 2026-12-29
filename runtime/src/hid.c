@@ -1,4 +1,4 @@
-#include "runtime.h"
+#include "hid_coop.h"
 
 #include <string.h>
 #include <pthread.h>
@@ -43,7 +43,8 @@ enum {
 
 #define HID_SIZE 0x40000u
 #define NPAD_BASE 0x9A00u
-#define LIFO_OFF 0x28u
+#define NPAD_STRIDE 0x5000u
+#define NPAD_CONDITION 0x3e200u
 
 struct pad_mapping {
     uint8_t *mem;
@@ -77,29 +78,19 @@ uint64_t hid_from_ps5(uint32_t buttons, uint8_t l2, uint8_t r2) {
     return sw;
 }
 
-struct pad_sample {
-    uint64_t buttons;
-    int32_t axes[4];
-};
-
 static void put_u32(uint8_t *p, uint32_t v) { __atomic_store_n((uint32_t *)(void *)p, v, __ATOMIC_RELEASE); }
 static void put_u64(uint8_t *p, uint64_t v) { __atomic_store_n((uint64_t *)(void *)p, v, __ATOMIC_RELEASE); }
 static uint64_t get_u64(uint8_t *p) { return __atomic_load_n((uint64_t *)(void *)p, __ATOMIC_ACQUIRE); }
 
-static void init_pad(uint8_t *memory) {
-    uint8_t *pad = memory + NPAD_BASE;
-    put_u32(pad, 1u);  /* FullKey style and device */
-    put_u64(pad + LIFO_OFF + 8, 17);
-    put_u32(pad + 0x4188, 1u);
-    put_u64(pad + 0x4190, 7u << 13);
-    for (int i = 0; i < 3; ++i) put_u32(pad + 0x419c + 4*i, 4u);
-    uint8_t *condition = memory + 0x3e200;
-    condition[4] = condition[12] = 1;
-    put_u32(condition + 8, 1);
+static uint8_t *ring_for(uint8_t *pad, uint32_t style) {
+    /* Mouse-capable styles share the ordinary Joy-Con sample rings. */
+    unsigned index = style == HID_FULL ? 0 :
+        (style == HID_DUAL || style == HID_DUAL_MOUSE) ? 2 :
+        (style == HID_LEFT || style == HID_LEFT_MOUSE) ? 3 : 4;
+    return pad + 0x28 + index * 0x350;
 }
 
-static void push_sample(uint8_t *memory, const struct pad_sample *state) {
-    uint8_t *ring = memory + NPAD_BASE + LIFO_OFF;
+static void push_sample(uint8_t *ring, const struct hid_sample *state, unsigned attrs) {
     uint64_t next = (get_u64(ring + 16) + 1) % 17;
     uint64_t count = get_u64(ring + 24);
     uint8_t *entry = ring + 32 + next * 0x30;
@@ -108,28 +99,53 @@ static void push_sample(uint8_t *memory, const struct pad_sample *state) {
     put_u64(entry + 8, g_sample);
     put_u64(entry + 16, state->buttons);
     for (int i = 0; i < 4; ++i) put_u32(entry + 24 + 4*i, (uint32_t)state->axes[i]);
-    put_u32(entry + 40, 1u); /* connected */
+    put_u32(entry + 40, attrs);
     put_u64(entry, seq);
     put_u64(ring, g_sample);
     put_u64(ring + 16, next);
     put_u64(ring + 24, count < 16 ? count + 1 : 16);
 }
 
-static int32_t axis_value(uint8_t v, int invert) {
-    int32_t scaled = ((int32_t)v - 128) * (invert ? -256 : 256);
-    return scaled > 32767 ? 32767 : scaled;
+static void write_pad(uint8_t *pad, const struct hid_sample *state) {
+    const uint32_t old = __atomic_load_n((uint32_t *)(void *)pad, __ATOMIC_ACQUIRE);
+    const uint32_t style = state->style;
+    if (!old && !style) return;
+    if (old != style && old) {
+        /* Retire the old ring with a release. Discard pre-reconnect edges. */
+        uint8_t *old_ring = ring_for(pad, old);
+        push_sample(old_ring, &(struct hid_sample){0}, 0);
+        put_u64(old_ring + 24, 1);
+        put_u32(pad, 0);
+    }
+    int left = style == HID_LEFT || style == HID_LEFT_MOUSE;
+    int right = style == HID_RIGHT || style == HID_RIGHT_MOUSE;
+    if (old != style) {
+        uint32_t device = !style ? 0 : style == HID_FULL ? 1 : left ? 16 : right ? 32 : 48;
+        put_u32(pad + 4, left || right);
+        put_u32(pad + 0x4188, device);
+        put_u64(pad + 0x4190, !style ? 0 : left ? 5u << 13 : right ? 3u << 13 : 7u << 13);
+        for (int i = 0; i < 3; ++i) put_u32(pad + 0x419c + 4*i, style ? 4u : 0u);
+        if (!style) return;
+        put_u64(ring_for(pad, style) + 8, 17);
+    }
+    push_sample(ring_for(pad, style), state, style == HID_FULL ? 1 : left ? 5 : right ? 17 : 21);
+    if (old != style) put_u32(pad, style);
 }
 
-void hid_set_ps5(uint32_t buttons, uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry, uint8_t l2,
-                 uint8_t r2) {
-    struct pad_sample state = {hid_from_ps5(buttons, l2, r2),
-        {axis_value(lx, 0), axis_value(ly, 1), axis_value(rx, 0), axis_value(ry, 1)}};
+static void publish_to(uint8_t *memory, const struct hid_sample samples[2], uint32_t hold) {
+    uint8_t *condition = memory + NPAD_CONDITION;
+    put_u32(condition + 8, hold);
+    condition[4] = condition[12] = 1;
+    for (int i = 0; i < 2; ++i)
+        write_pad(memory + NPAD_BASE + NPAD_STRIDE*i, &samples[i]);
+}
+
+void hid_publish(const struct hid_sample samples[2], uint64_t primary, uint32_t hold) {
     pthread_mutex_lock(&g_pad_lock);
-    if (!g_sample) init_pad(g_hid);
-    g_buttons = state.buttons;
+    g_buttons = primary; /* Debug and setup remain on the initial user. */
     ++g_sample;
-    push_sample(g_hid, &state);
-    for (struct pad_mapping *m = g_mapped; m; m = m->next) push_sample(m->mem, &state);
+    publish_to(g_hid, samples, hold);
+    for (struct pad_mapping *m = g_mapped; m; m = m->next) publish_to(m->mem, samples, hold);
     pthread_mutex_unlock(&g_pad_lock);
 }
 
@@ -142,10 +158,9 @@ int hid_map_shared(void *memory, size_t size) {
     struct pad_mapping *m = malloc(sizeof *m);
     if (!m) { pthread_mutex_unlock(&g_pad_lock); return -1; }
     if (!g_sample) {
-        const struct pad_sample neutral = {0};
-        init_pad(g_hid);
+        const struct hid_sample neutral[2] = {{.style = HID_FULL}, {0}};
         ++g_sample;
-        push_sample(g_hid, &neutral);
+        publish_to(g_hid, neutral, 1);
     }
     memcpy(memory, g_hid, HID_SIZE);
     m->mem = memory;

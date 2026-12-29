@@ -1,5 +1,5 @@
 #include "runtime.h"
-#include "ps5host.h"
+#include "ps5host_internal.h"
 
 #include <signal.h>
 #include <stdatomic.h>
@@ -20,16 +20,53 @@ static size_t g_n;
 static size_t g_cap;
 static int g_sorted;
 
+// Built after registrations have been sorted and deduplicated. A compact
+// index keeps the authoritative name/function table untouched. Entries are
+// immutable during execution and every hit checks the entire address.
+static uint32_t *dispatch_slots;
+static size_t dispatch_mask;
+
+// Each worker repeatedly visits a small set of controllers and engine jobs.
+// Keep both the exact key and the result in the worker's own cache line.
+// Registration is serialized before execution just like the main lookup table.
+typedef struct { uint64_t address; RecompFn fn; } DispatchHint;
+static DispatchHint hot_calls[64][256] __attribute__((aligned(64)));
+static inline size_t hot_slot(uint64_t addr) {
+    return ((addr >> 2) ^ (addr >> 10) ^ (addr >> 18)) & 255u;
+}
+static size_t dispatch_home(uint64_t addr, size_t mask) {
+    addr ^= addr >> 33;
+    addr *= UINT64_C(0xff51afd7ed558ccd);
+    addr ^= addr >> 33;
+    return (size_t)addr & mask;
+}
+static void prepare_dispatch_slots(void) {
+    if (dispatch_slots || !g_sorted || !g_n || g_n > 1000000u) return;
+    size_t count = 16;
+    while (count < g_n + (g_n+1)/2) count *= 2;
+    uint32_t *slots = (uint32_t *)calloc(count, sizeof(*slots));
+    if (!slots) return;
+    const size_t mask = count - 1;
+    for (size_t i = 0; i < g_n; ++i) {
+        size_t pos = dispatch_home(g_addrs[i],mask);
+        while (slots[pos]) pos = (pos + 1) & mask;
+        slots[pos] = (uint32_t)(i + 1);
+    }
+    dispatch_mask = mask;
+    dispatch_slots = slots;
+    host_log("rt","Dispatch index ready for %zu calls (%zu KiB)", g_n, count * sizeof(*slots) / 1024);
+}
+
 /* One writer per native game worker. Only the title's watchdog reads these
  * records. It never suspends another thread or inspects its live stack. */
 typedef struct __attribute__((aligned(64))) {
     atomic_uint_fast64_t id, target, caller;
     atomic_uint sequence, service;
+    DispatchHint *hints;
+    unsigned sample_epoch;
 } WorkerTrace;
 static WorkerTrace workers[64];
-static _Thread_local WorkerTrace *this_worker;
 static atomic_uint flight_sample_epoch;
-static _Thread_local unsigned worker_sample_epoch;
 
 void rt_request_flight_sample(void) {
     atomic_fetch_add_explicit(&flight_sample_epoch, 1, memory_order_relaxed);
@@ -37,11 +74,11 @@ void rt_request_flight_sample(void) {
 
 /* The sampled worker reads its own guest frames at a normal service boundary.
  * This also records workers making progress inside a polling loop. */
-static void trace_flight_sample(const CPUState *ctx, unsigned service) {
-    if (!ctx || !this_worker || !service) return;
+static void trace_flight_sample(WorkerTrace *worker, const CPUState *ctx, unsigned service) {
+    if (!ctx || !worker || !service) return;
     unsigned epoch = atomic_load_explicit(&flight_sample_epoch, memory_order_relaxed);
-    if (epoch == worker_sample_epoch) return;
-    worker_sample_epoch = epoch;
+    if (epoch == worker->sample_epoch) return;
+    worker->sample_epoch = epoch;
     uint64_t fp = ctx->x[29], sp = ctx->sp;
     unsigned long long frames[5] = {0};
     for (unsigned i = 0; i < 5 && fp >= sp && fp - sp < (2u << 20) &&
@@ -53,15 +90,33 @@ static void trace_flight_sample(const CPUState *ctx, unsigned service) {
         fp = pair[0];
     }
     host_log("flight", "Active worker %llu sample %u service %u arg %llx caller %llx parents %llx %llx %llx %llx %llx",
-             (unsigned long long)atomic_load_explicit(&this_worker->id, memory_order_relaxed), epoch,
+             (unsigned long long)atomic_load_explicit(&worker->id, memory_order_relaxed), epoch,
              service - 1, (unsigned long long)ctx->x[0], (unsigned long long)ctx->x[30],
              frames[0], frames[1], frames[2], frames[3], frames[4]);
 }
 
 
 void rt_trace_thread(unsigned slot, uint64_t id) {
-    this_worker = slot < 64 ? &workers[slot] : NULL;
-    if (this_worker) atomic_store_explicit(&this_worker->id, id, memory_order_release);
+    WorkerTrace *worker = slot < 64 ? &workers[slot] : NULL;
+    if (worker) {
+        worker->hints = hot_calls[slot];
+        worker->sample_epoch = 0;
+        atomic_store_explicit(&worker->id, id, memory_order_release);
+    }
+    host_bind_guest_worker(worker);
+}
+
+// Sample existing per-worker progress counters once per display window.
+// This adds no shared counter updates to the hot dispatch path.
+uint64_t rt_window_dispatches(void) {
+    static unsigned previous[64];
+    uint64_t total = 0;
+    for (unsigned i = 0; i < 64; ++i) {
+        unsigned seq = atomic_load_explicit(&workers[i].sequence, memory_order_relaxed) & ~1u;
+        total += (seq - previous[i]) / 2;
+        previous[i] = seq;
+    }
+    return total;
 }
 
 void rt_report_flight_workers(void) {
@@ -81,9 +136,9 @@ void rt_report_flight_workers(void) {
     }
 }
 
-static void note_pc(CPUState *ctx, uint64_t pc, unsigned service) {
-    if (service) trace_flight_sample(ctx, service);
-    WorkerTrace *worker = this_worker;
+static inline WorkerTrace *note_pc(CPUState *ctx, uint64_t pc, unsigned service) {
+    WorkerTrace *worker = host_record_guest_pc(pc);
+    if (service) trace_flight_sample(worker, ctx, service);
     if (worker) {
         const unsigned seq = atomic_load_explicit(&worker->sequence, memory_order_relaxed);
         atomic_store_explicit(&worker->sequence, seq + 1, memory_order_relaxed);
@@ -95,7 +150,7 @@ static void note_pc(CPUState *ctx, uint64_t pc, unsigned service) {
     if (ctx) {
         ctx->pc = pc;
     }
-    host_set_guest_pc(pc);
+    return worker;
 }
 
 static int ensure(size_t more) {
@@ -137,6 +192,10 @@ void rt_register_functions(const uint64_t *addrs, const RecompFn *fns, size_t n)
         g_fns[g_n] = fns[i];
         g_n++;
     }
+    if (dispatch_slots) memset(hot_calls, 0, sizeof hot_calls);
+    free(dispatch_slots);
+    dispatch_slots = NULL;
+    dispatch_mask = 0;
     g_sorted = 0;
     host_log("rt", "registered %zu functions (total %zu)", n, g_n);
 }
@@ -194,6 +253,7 @@ static void sort_table(void) {
 
 void rt_dispatch_finalize(void) {
     sort_table();
+    prepare_dispatch_slots();
     uint64_t digest = UINT64_C(14695981039346656037);
     for (size_t i = 0; i < g_n; ++i)
         digest = (digest ^ g_addrs[i]) * UINT64_C(1099511628211);
@@ -201,10 +261,25 @@ void rt_dispatch_finalize(void) {
              (unsigned long long)digest);
 }
 
-RecompFn rt_lookup(uint64_t addr) {
+static RecompFn lookup_worker(uint64_t addr, WorkerTrace *worker) {
     size_t lo, hi;
     if (!g_sorted) {
         sort_table();
+    }
+    if (dispatch_slots) {
+        DispatchHint *hint = worker ? worker->hints + hot_slot(addr) : NULL;
+        if (hint && hint->address == addr && hint->fn) return hint->fn;
+        size_t pos = dispatch_home(addr,dispatch_mask);
+        while (dispatch_slots[pos]) {
+            const size_t i = dispatch_slots[pos] - 1;
+            if (g_addrs[i] == addr) {
+                const RecompFn fn = g_fns[i];
+                if (hint) *hint = (DispatchHint){addr,fn};
+                return fn;
+            }
+            pos = (pos + 1) & dispatch_mask;
+        }
+        return NULL;
     }
     lo = 0;
     hi = g_n;
@@ -220,6 +295,10 @@ RecompFn rt_lookup(uint64_t addr) {
         return g_fns[lo];
     }
     return NULL;
+}
+
+RecompFn rt_lookup(uint64_t addr) {
+    return lookup_worker(addr, host_guest_worker());
 }
 
 static void missing(const char *what, CPUState *ctx, uint64_t target) {
@@ -267,10 +346,10 @@ static void note_rtld(const char *what, uint64_t target) {
 
 void rt_call(CPUState *ctx, uint64_t target) {
     RecompFn fn;
-    note_pc(ctx, target, 0);
+    WorkerTrace *worker = note_pc(ctx, target, 0);
     flag_unrelocated("rt_call", ctx, target);
     note_rtld("rt_call", target);
-    fn = rt_lookup(target);
+    fn = lookup_worker(target, worker);
     if (!fn) {
         missing("rt_call", ctx, target);
         rt_trap(ctx, target, 0);
@@ -281,10 +360,10 @@ void rt_call(CPUState *ctx, uint64_t target) {
 
 void rt_tailcall(CPUState *ctx, uint64_t target) {
     RecompFn fn;
-    note_pc(ctx, target, 0);
+    WorkerTrace *worker = note_pc(ctx, target, 0);
     flag_unrelocated("rt_tailcall", ctx, target);
     note_rtld("rt_tailcall", target);
-    fn = rt_lookup(target);
+    fn = lookup_worker(target, worker);
     if (!fn) {
         missing("rt_tailcall", ctx, target);
         rt_trap(ctx, target, 0);
@@ -299,10 +378,10 @@ void rt_tailjump(CPUState *ctx) {
 }
 
 void rt_svc(CPUState *ctx, uint32_t imm, uint64_t pc) {
-    note_pc(ctx, pc, imm + 1);
+    WorkerTrace *worker = note_pc(ctx, pc, imm + 1);
     extern void svc_dispatch(CPUState *ctx, uint32_t imm, uint64_t pc);
     svc_dispatch(ctx, imm, pc);
-    if (this_worker) atomic_store_explicit(&this_worker->service, 0, memory_order_relaxed);
+    if (worker) atomic_store_explicit(&worker->service, 0, memory_order_relaxed);
 }
 
 static void die(const char *what, uint64_t pc, uint32_t word) {
@@ -348,6 +427,10 @@ void rt_set_fpcr(CPUState *ctx, uint32_t v) {
 }
 
 uint64_t rt_cntfrq(void) {
+#ifdef PS5_TARGET
+    // This is a hardware constant on the console. Guest clock reads are hot.
+    return 31250000ull;
+#else
     const char *e = getenv("RECOMP_CNTFRQ");
     if (e && *e) {
         unsigned long long f = strtoull(e, NULL, 10);
@@ -356,11 +439,12 @@ uint64_t rt_cntfrq(void) {
         }
     }
     return 31250000ull;
+#endif
 }
 
 uint64_t rt_cntvct(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * rt_cntfrq() +
-           (uint64_t)ts.tv_nsec * rt_cntfrq() / 1000000000ull;
+    const uint64_t frequency = rt_cntfrq();
+    return (uint64_t)ts.tv_sec * frequency + (uint64_t)ts.tv_nsec * frequency / 1000000000ull;
 }

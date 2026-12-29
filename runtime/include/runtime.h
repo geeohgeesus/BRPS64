@@ -139,7 +139,7 @@ void hid_unmap_shared(void *memory);
 void *hid_shared(void);
 uint32_t hid_shared_size(void);
 
-/* Map /data/sar-ps5/guest.elf (the lifted code) and bind it to this process.
+/* Map /data/BRPS64/guest.elf (the lifted code) and bind it to this process.
  * 0 if there is no blob, or the blob was mapped and its constructors ran.
  * -1 if a blob was present and could not be mapped. The shell keeps running. */
 int guest_blob_load(void);

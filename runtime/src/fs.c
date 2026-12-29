@@ -280,19 +280,29 @@ int fs_set_root(const char *game_dir) {
     return 0;
 }
 
-#ifdef SAR_GAME_GPU
-extern int brps64_rebuild_menu(const char *game, const char *cache);
-
-static int prepare_native_menu(const char *rows) {
+int brps64_current_menu(const char *rows, uint64_t archive_size) {
     SarRowHeader header;
     FILE *fp = fopen(rows, "rb");
     if (fp) {
         int current = fread(&header, sizeof header, 1, fp) == 1 &&
                       memcmp(header.magic, "BRROWS1", sizeof header.magic) == 0 &&
-                      header.original_size == g_archive_size && header.reserved == 1;
+                      // A zero size asks only whether the compiled game has the
+                      // language control added in revision 2. Revision 3 changes
+                      // text only, so refresh the overlay without a game relink.
+                      (archive_size ? header.original_size == archive_size && header.reserved == 3
+                                    : header.reserved == 2 || header.reserved == 3);
         fclose(fp);
-        if (current) return 1;
+        return current;
     }
+    return 0;
+}
+
+#ifdef SAR_GAME_GPU
+extern int brps64_rebuild_menu(const char *game, const char *cache);
+extern int barrel_setup_keep_old_controls(void);
+
+static int prepare_native_menu(const char *rows) {
+    if (brps64_current_menu(rows, g_archive_size)) return 1;
     char cache[768];
     int length = snprintf(cache, sizeof cache, "%s/shader-cache", host_build_root());
     if (length < 0 || (size_t)length >= sizeof cache) return 0;
@@ -342,12 +352,14 @@ int fs_index(void) {
 #endif
     int use_rows = 1;
 #ifdef SAR_GAME_GPU
-    if (g_archive_fd >= 0) use_rows = prepare_native_menu(rows);
+    if (archive_fd >= 0 && !barrel_setup_keep_old_controls() &&
+        (g_archive_fd >= 0 || strcmp(host_build_root(), host_data_root()) != 0))
+        use_rows = prepare_native_menu(rows);
 #endif
     int rows_loaded = row_mount(use_rows ? rows : NULL, archive_fd, g_archive_base, g_archive_size);
     if (!use_rows) host_log("fs", "Native menu update failed; using the original game assets");
     if (archive_fd >= 0 && g_archive_fd < 0) close(archive_fd);
-    if (rows_loaded) host_log("fs", rows_loaded > 0 ? "Native mission rows loaded" : "Native row file differs from this archive");
+    if (rows_loaded) host_log("fs", rows_loaded > 0 ? "Native menu rows loaded" : "Native row file differs from this archive");
     struct stat cvar;
     snprintf(g_cvar_override, sizeof g_cvar_override, "%s/romfs_override/veclipse_build.cvar", g_root);
     g_cvar_size = 0;

@@ -19,6 +19,12 @@ void host_crash_install(void);
 int host_debug_start(int port);
 int host_debug_port(void);
 
+// The dispatch loop needs both the current worker and an exact fault PC.
+// Keep the two in a single emulated TLS object on PS5.
+void host_bind_guest_worker(void *worker);
+void *host_guest_worker(void);
+void *host_record_guest_pc(uint64_t pc);
+
 void host_paths_init(void);
 const char *host_ini_path(void);
 

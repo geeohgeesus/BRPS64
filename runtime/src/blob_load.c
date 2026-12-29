@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "hid_coop.h"
 #include "boot_progress.h"
 #include "ps5host.h"
 
@@ -2409,7 +2410,10 @@ static void *guest_thread(void *arg) {
     /* Renderer bindings resolve names from this module pass before it is released. */
     int exports_ready = 1;
 #ifdef SAR_GAME_GPU
-    if (guest_memory_fixed()) exports_ready = sar_graphics_install();
+    if (guest_memory_fixed()) {
+        exports_ready = sar_graphics_install();
+        if (exports_ready) hid_install_controller_services();
+    }
 #endif
     exp_free();
     if (!exports_ready) { sar_boot_progress(SAR_BOOT_ERROR,0,0);return NULL; }

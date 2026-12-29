@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 #ifndef SAR_DATA_DEFAULT
-#define SAR_DATA_DEFAULT "/data/sar-ps5"
+#define SAR_DATA_DEFAULT "/data/BRPS64"
 #endif
 #ifndef SAR_INI_NAME
 #define SAR_INI_NAME "sar.ini"
@@ -25,6 +25,12 @@ extern "C" {
 /* Starts paths, the log, the crash handler and (if the ini asks) the debug port.
  * Returns after the log file is open. Does not touch the display. */
 void host_boot(int argc, char **argv);
+
+uint32_t ps5_pad_buttons(void);
+void ps5_pad_sticks(uint8_t *lx, uint8_t *ly, uint8_t *rx, uint8_t *ry, uint8_t *l2, uint8_t *r2);
+int ps5_pad_second(uint32_t *buttons, uint8_t *lx, uint8_t *ly, uint8_t *rx, uint8_t *ry,
+                   uint8_t *l2, uint8_t *r2);
+void ps5_pad_gravity(int player, float xyz[3]);
 
 void host_log(const char *tag, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 /* Same as host_log, then writes that one line to the log file before returning. */

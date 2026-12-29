@@ -1,4 +1,7 @@
 #include "compile.h"
+#include "cpu-recipe.h"
+#include "../runtime/setup/compile_checkpoint.hpp"
+#include <atomic>
 #include "../runtime/setup/compile_jobs.hpp"
 #include <ps5platform/kernel.h>
 #include <ps5platform/heap.h>
@@ -16,12 +19,18 @@
 #include <string.h>
 #include <unistd.h>
 #include <string>
-#include <sys/mman.h>
+#include "../runtime/setup/link_objects.hpp"
+#include "../runtime/setup/physics_update.hpp"
+#include <sys/stat.h>
 
 extern "C" const CompileFile barrel_headers[];
 extern "C" const int barrel_header_count;
 
-static int compile_unit(const char *output, const char *source, size_t length, size_t &object_length) {
+static barrel_setup::CompileCheckpoint checkpoint;
+static std::atomic<bool> checkpoint_error{false};
+static size_t reused;
+static std::string job_dir;
+static int compile_unit(size_t slot, const char *output, const char *source, size_t length, size_t &object_length) {
     const char *path = "/br/unit.cpp";
     const char *args[] = {
         "-triple", "x86_64-sie-ps5", "-emit-obj", "-mrelocation-model", "pic", "-pic-level", "2",
@@ -64,64 +73,30 @@ static int compile_unit(const char *output, const char *source, size_t length, s
     std::unique_ptr<void, decltype(&free)> kept(object, free);
     if (ok) ok = rename(tmp.c_str(),out.c_str()) == 0;
     if (!ok) return -3;
+    if (!checkpoint_error.load(std::memory_order_relaxed) &&
+        !checkpoint.record(slot, name, b, obj_size) && !checkpoint_error.exchange(true))
+        host_log_sync("setup", "Partial CPU checkpoint unavailable. Continuing this module");
     object_length = obj_size;
     return 0;
 }
-
-class FileView {
-public:
-    FileView() = default;
-    FileView(const FileView &) = delete;
-    FileView &operator=(const FileView &) = delete;
-    ~FileView() {
-        if (mapped_) munmap(address_, length_);
-        else free(address_);
-    }
-    bool open_read(const std::string &path, size_t limit) {
-        int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW);
-        if (fd < 0) return false;
-        off_t end = lseek(fd, 0, SEEK_END);
-        if (end <= 0 || static_cast<uint64_t>(end) > limit || lseek(fd,0,SEEK_SET) != 0) {
-            close(fd);
-            return false;
-        }
-        length_ = static_cast<size_t>(end);
-        address_ = mmap(nullptr, length_, PROT_READ, MAP_PRIVATE, fd, 0);
-        if (address_ != MAP_FAILED) {
-            mapped_ = true;
-            close(fd);
-            return true;
-        }
-        address_ = malloc(length_);
-        size_t read_bytes = 0;
-        while (address_ && read_bytes < length_) {
-            ssize_t n = read(fd, static_cast<char *>(address_) + read_bytes, length_ - read_bytes);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) break;
-            read_bytes += size_t(n);
-        }
-        close(fd);
-        return read_bytes == length_;
-    }
-    const char *data() const { return static_cast<const char *>(address_); }
-    size_t size() const { return length_; }
-private:
-    void *address_ = nullptr;
-    size_t length_ = 0;
-    bool mapped_ = false;
-};
 
 extern "C" int barrel_setup_cpu_progress(const char *, unsigned long long, unsigned long long);
 extern "C" int barrel_setup_poll_input(void);
 static std::unique_ptr<barrel_setup::CompileStream> stream;
 static std::string module_name;
-static size_t next_log;
+static size_t next_log, expected_objects;
 static bool draining;
 
-static int compile_source(const std::string &path, const char *data, size_t size, size_t &bytes, void *) {
-    int rc = compile_unit(path.c_str(), data, size, bytes);
+static int compile_source(size_t slot, const std::string &path, const char *data, size_t size, size_t &bytes, void *) {
+    int rc = compile_unit(slot, path.c_str(), data, size, bytes);
     if (rc) host_log_sync("setup", "Compiler stopped for %s (%d)", path.c_str(), rc);
     return rc;
+}
+
+extern "C" int barrel_object_progress(size_t total) {
+    if (!stream) return 0;
+    expected_objects = total;
+    return barrel_setup_cpu_progress("Building CPU objects", stream->done(), total);
 }
 
 static bool compiler_tick(size_t done, size_t submitted, void *) {
@@ -132,19 +107,44 @@ static bool compiler_tick(size_t done, size_t submitted, void *) {
                       module_name.c_str(), done, submitted, heap.peak_bytes >> 20);
         next_log = done + 128;
     }
+    if (expected_objects)
+        return barrel_setup_cpu_progress("Building CPU objects", done, expected_objects) != 0;
     return draining ? barrel_setup_cpu_progress("Finishing CPU objects", done, submitted) != 0
                     : barrel_setup_poll_input() != 0;
 }
 
 extern "C" void barrel_reset_queue() {
     stream.reset();
+    checkpoint.reset();
+    checkpoint_error = false;
+    job_dir.clear();
+    reused = 0;
     module_name.clear();
-    next_log = 0;
+    next_log = expected_objects = 0;
     draining = false;
     lld_mem_clear();
 }
 
-extern "C" void barrel_begin_compile(const char *name) {
+extern "C" void barrel_checkpoint_module(const void *data, size_t size) {
+    if (!checkpoint.begin(job_dir, BRPS64_CPU_RECIPE, data, size)) {
+        checkpoint_error = true;
+        host_log_sync("setup", "Could not open CPU checkpoint for %s", module_name.c_str());
+    }
+}
+
+extern "C" int barrel_reuse_unit(const char *path) {
+    if (!stream) return -1;
+    size_t bytes = checkpoint.lookup(stream->next_slot(), path);
+    if (!bytes) return 0;
+    if (stream->reuse(path, bytes)) return -1;
+    ++reused;
+    if (reused == 1 || reused % 512 == 0)
+        host_log_sync("setup", "Resumed %zu verified CPU objects for %s", reused, module_name.c_str());
+    return 1;
+}
+
+extern "C" void barrel_begin_compile(const char *name, const char *outdir) {
+    job_dir = outdir;
     module_name = name;
     int64_t offset = 0;
     size_t available = 0;
@@ -161,7 +161,14 @@ extern "C" void barrel_begin_compile(const char *name) {
 }
 
 extern "C" int barrel_submit_source(const char *path, const char *data, size_t size) {
-    return stream ? stream->submit(path, data, size, compiler_tick) : -1;
+    if (!stream) return -1;
+    // The tiny loader module uses write_stream rather than emit_batches.
+    // It discovers extra entry points as it goes, so check its cache here.
+    if (module_name == "rtld") {
+        const int hit = barrel_reuse_unit(path);
+        if (hit != 0) return hit > 0 ? 0 : -1;
+    }
+    return stream->submit(path, data, size, compiler_tick);
 }
 
 static bool valid_object_name(const std::string &name, const std::string &module) {
@@ -195,8 +202,11 @@ extern "C" int barrel_compile_queued(const char *outdir, const char *module) {
     draining = true;
     int status = stream->finish(compiler_tick);
     if (status != 0) return status;
+    if (expected_objects && stream->results().size() != expected_objects) return -3;
     if (!publish_objects(outdir, module)) return -3;
-    host_log_sync("setup", "Prepared %zu PS5 objects for %s", stream->results().size(), module);
+    checkpoint.reset();
+    // Keep the small checkpoint for local repairs if one completed file is lost.
+    host_log_sync("setup", "Prepared %zu PS5 objects for %s (%zu reused)", stream->results().size(), module, reused);
     return 0;
 }
 
@@ -252,7 +262,15 @@ static bool valid_game_elf(const unsigned char *data, size_t size) {
     return has_code && dynamic && symbols && unresolved == 0;
 }
 
-static bool module_object_names(const std::string &dir,const std::string &module,std::vector<std::string> &out) {
+struct ObjectRef {
+    std::string path;
+    size_t bytes; // Zero only for a legacy directory with no size inventory.
+    bool operator<(const ObjectRef &other) const { return path < other.path; }
+    bool operator==(const ObjectRef &other) const { return path == other.path; }
+};
+
+static bool module_object_names(const std::string &dir, const std::string &module,
+                                std::vector<ObjectRef> &out, bool check_files, bool subset = false) {
     const std::string inventory = dir+"/objects.v1";
     int inventory_fd = open(inventory.c_str(), O_RDONLY|O_NOFOLLOW);
     if (inventory_fd >= 0) {
@@ -261,7 +279,8 @@ static bool module_object_names(const std::string &dir,const std::string &module
         size_t count = 0;
         bool ok = fscanf(file, "BRCPU1 %zu", &count) == 1 && count >= 2 && count <= 200000;
         bool dispatch = false;
-        std::vector<std::string> paths;
+        std::vector<ObjectRef> paths;
+        if (ok) paths.reserve(count);
         for (size_t i=0; ok && i<count; ++i) {
             size_t bytes = 0;
             char name[128]{};
@@ -269,23 +288,27 @@ static bool module_object_names(const std::string &dir,const std::string &module
                  && valid_object_name(name,module);
             if (!ok) break;
             const std::string path = dir+"/"+name;
-            int fd = open(path.c_str(), O_RDONLY|O_NOFOLLOW);
-            if (fd < 0) { ok = false; break; }
-            ok = lseek(fd,0,SEEK_END) == static_cast<off_t>(bytes);
-            close(fd);
+            // On a relink the object reader checks size and format together.
+            // Only open here when testing whether a module is still complete.
+            if (check_files) {
+                int fd = open(path.c_str(), O_RDONLY|O_NOFOLLOW);
+                if (fd < 0) { ok = false; break; }
+                ok = lseek(fd,0,SEEK_END) == static_cast<off_t>(bytes);
+                close(fd);
+            }
             if (name == module+"_dispatch.cpp.o") dispatch = true;
-            paths.push_back(path);
+            paths.push_back({path, bytes});
         }
         char extra = 0;
         if (ok && fscanf(file, " %c", &extra) != EOF) ok = false;
         if (ferror(file)) ok = false;
         fclose(file);
         std::sort(paths.begin(),paths.end());
-        if (!ok || !dispatch || std::adjacent_find(paths.begin(),paths.end()) != paths.end()) return false;
-        out.insert(out.end(),paths.begin(),paths.end());
+        if (!ok || dispatch == subset || std::adjacent_find(paths.begin(),paths.end()) != paths.end()) return false;
+        out = std::move(paths);
         return true;
     }
-    if (errno != ENOENT) return false;
+    if (subset || errno != ENOENT) return false;
     std::string filename=dir+"/"+module+".elf";
     // The atomically published module ELF is the completion marker. Only read the header here.
     int marker=open(filename.c_str(),O_RDONLY|O_NOFOLLOW);
@@ -302,30 +325,81 @@ static bool module_object_names(const std::string &dir,const std::string &module
         std::string name=x->d_name;
         if (name.rfind(prefix,0)!=0 || name.size()<7 || name.compare(name.size()-6,6,".cpp.o")!=0) continue;
         if (name==module+"_dispatch.cpp.o") dispatch=true;
-        out.push_back(dir+"/"+name);
+        out.push_back({dir+"/"+name, 0});
     }
     closedir(folder);
+    std::sort(out.begin(), out.end());
     return dispatch && out.size()>=2;
 }
 
 extern "C" int barrel_module_complete(const char *working,const char *name) {
     if (!working || !name) return 0;
-    std::vector<std::string> old;
-    return module_object_names(std::string(working)+"/cpu-"+name,name,old) ? 1 : 0;
+    std::vector<ObjectRef> old;
+    return module_object_names(std::string(working)+"/cpu-"+name,name,old,true) ? 1 : 0;
 }
 
-extern "C" int barrel_link_game(const char *working, const char *output) {
+
+// Only a successful atomic link can mark the cached executable current.
+// A different input has its own build directory. A changed CPU recipe
+// invalidates this marker as well as the resumable partial-object records.
+static bool physics_marker(const std::string &build, bool publish) {
+    struct stat info{};
+    if (stat((build + "/guest.elf").c_str(), &info) || info.st_size <= 0) return false;
+    const std::string key = std::string(BRPS64_CPU_RECIPE) + " " +
+                            std::to_string(static_cast<unsigned long long>(info.st_size)) + "\n";
+    const auto path = build + "/physics-v1.ready";
+    if (!publish) {
+        int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+        if (fd < 0) return false;
+        char data[128];
+        const auto n = read(fd, data, sizeof data);
+        close(fd);
+        return n == static_cast<ssize_t>(key.size()) && !memcmp(data, key.data(), key.size());
+    }
+    const auto tmp = path + ".part";
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    bool ok = write(fd, key.data(), key.size()) == static_cast<ssize_t>(key.size()) && !fsync(fd);
+    if (close(fd)) ok = false;
+    return ok && !rename(tmp.c_str(), path.c_str());
+}
+
+extern "C" int barrel_physics_pending(const char *working) {
+    const std::string build(working);
+    if (physics_marker(build, false)) return 0;
+    std::vector<ObjectRef> old;
+    return module_object_names(build + "/cpu-main", "main", old, false) &&
+           old.size() == 8029 && old.front().bytes != 0;
+}
+
+extern "C" int barrel_link_game(const char *working, const char *output, int refresh, int fresh_main) {
     const char *modules[]={"main","sdk","subsdk0","subsdk1","subsdk2","subsdk3"};
-    std::vector<std::string> paths;
+    std::vector<ObjectRef> paths;
     for (const char *m:modules) {
-        std::vector<std::string> batch;
-        if (!module_object_names(std::string(working)+"/cpu-"+m,m,batch)) {
+        std::vector<ObjectRef> batch;
+        if (!module_object_names(std::string(working)+"/cpu-"+m,m,batch,false)) {
             host_log_sync("setup","Incomplete game module: %s",m);
             return -1;
         }
-        std::sort(batch.begin(),batch.end());
-        paths.insert(paths.end(),batch.begin(),batch.end());
+        if (refresh && !strcmp(m, "main")) {
+            std::vector<ObjectRef> updates;
+            if (!module_object_names(std::string(working) + "/cpu-physics-v1", m, updates, false, true) ||
+                !barrel_setup::use_physics_objects(batch, updates)) {
+                host_log_sync("setup","Physics update inventory does not match the installed main module");
+                return -2;
+            }
+            host_log_sync("setup","Physics update: %zu optimized objects, %zu original objects reused",
+                          updates.size(), batch.size() - updates.size());
+        }
+        for (auto &item : batch) paths.push_back(std::move(item));
     }
+    barrel_setup::LinkObjects objects;
+    host_log_sync("setup","Reserving input storage for %zu compiled objects",paths.size());
+    if (!objects.prepare(paths)) {
+        host_log_sync("setup","Input reservation failed before linking, errno %d",errno);
+        return -5;
+    }
+    host_log_sync("setup","Loading %zu compiled objects, %zu CPU blocks ready",paths.size(),objects.count());
     const char *image="/br/guest.elf";
     std::vector<const char *> flags={"-m","elf_x86_64","-shared","-z","max-page-size=0x4000","-z","notext",
                     "--eh-frame-hdr","--threads=1","--unresolved-symbols=ignore-all","-o",image};
@@ -336,25 +410,26 @@ extern "C" int barrel_link_game(const char *working, const char *output) {
         if (strcmp(o.path,"/br/builtins.a")!=0) flags.push_back(o.path);
     }
     std::vector<std::string> arguments;
-    std::vector<std::unique_ptr<FileView>> views;
     arguments.reserve(paths.size());
-    views.reserve(paths.size());
     for (size_t i=0;i<paths.size();++i) {
+        if (i && i%512==0)
+            host_log_sync("setup","Object read %zu/%zu, %zu MiB in %zu blocks",
+                          i,paths.size(),objects.bytes()>>20,objects.count());
         if ((i%32)==0 && !barrel_setup_cpu_progress("Reading compiled objects",i,paths.size())) {
             lld_mem_clear();return -1;
         }
-        auto view=std::make_unique<FileView>();
-        if (!view->open_read(paths[i],256u<<20) || view->size()<64 || memcmp(view->data(),"\177ELF",4)
-            || view->data()[4]!=2 || view->data()[5]!=1
-            || elf16(reinterpret_cast<const unsigned char *>(view->data())+16)!=1
-            || elf16(reinterpret_cast<const unsigned char *>(view->data())+18)!=62) {
+        size_t length=0;
+        const auto *data=objects.read_object(paths[i].path,paths[i].bytes,length);
+        if (!data) {
+            host_log_sync("setup","Object read failed at %zu/%zu, errno %d", i+1,paths.size(),errno);
             lld_mem_clear();return -2;
         }
         arguments.push_back("/br/object_"+std::to_string(i)+".o");
-        lld_mem_input(arguments.back().c_str(),view->data(),view->size());
+        lld_mem_input(arguments.back().c_str(),data,length);
         flags.push_back(arguments.back().c_str());
-        views.emplace_back(std::move(view));
     }
+    host_log_sync("setup","Object read %zu/%zu, %zu MiB in %zu blocks",
+                  paths.size(),paths.size(),objects.bytes()>>20,objects.count());
     flags.push_back("/br/builtins.a");
     lld_mem_output(image);
     if (!barrel_setup_cpu_progress("Linking the game",0,1)) { lld_mem_clear();return -1; }
@@ -367,16 +442,20 @@ extern "C" int barrel_link_game(const char *working, const char *output) {
     size_t bytes=0;
     auto *raw=static_cast<unsigned char*>(lld_take_output(image,&bytes));
     lld_mem_clear();
-    views.clear();
+    objects.clear();
     std::unique_ptr<void,decltype(&free)> owned(raw,free);
     if (rc || !valid_game_elf(raw,bytes)) return -3;
     const std::string tmp=std::string(output)+".part";
     int fd=open(tmp.c_str(),O_WRONLY|O_TRUNC|O_CREAT|O_NOFOLLOW,0600);
     if (fd<0) return -4;
-    size_t pos=0;
+    size_t pos=0, log_at=0;
     bool cancelled=false;
     while (pos<bytes) {
         if (!barrel_setup_cpu_progress("Writing linked game",pos,bytes)) {cancelled=true;break;}
+        if (pos>=log_at) {
+            host_log_sync("setup","Linked game write %zu/%zu MiB",pos>>20,bytes>>20);
+            log_at=pos+(128u<<20);
+        }
         size_t chunk=std::min(bytes-pos,size_t(2u<<20));
         ssize_t n=write(fd,raw+pos,chunk);
         if (n<0 && errno==EINTR) continue;
@@ -386,6 +465,12 @@ extern "C" int barrel_link_game(const char *working, const char *output) {
     bool ok=pos==bytes && !cancelled && fsync(fd)==0;
     if (close(fd)!=0) ok=false;
     if (!ok || rename(tmp.c_str(),output)!=0) return -4;
+    if (refresh || fresh_main) {
+        if (!physics_marker(working, true))
+            host_log_sync("setup", "Could not record the completed physics update");
+    } else {
+        unlink((std::string(working) + "/physics-v1.ready").c_str());
+    }
     host_log_sync("setup","Validated and wrote the linked game: %zu bytes",bytes);
     return 0;
 }

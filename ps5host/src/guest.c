@@ -29,16 +29,42 @@ struct thread_slot {
 static struct region g_regions[REGIONS];
 static atomic_uint g_region_seq;
 static struct thread_slot g_threads[THREADS];
-static atomic_uint_fast64_t g_guest_pc;
+// A fault handler needs the location of the thread that faulted. Publishing
+// every worker's every call to a single cache line also serializes unrelated
+// game jobs. Keep exact positions per thread and sample the global fallback.
+typedef struct {
+    atomic_uint_fast64_t pc;
+    unsigned publications;
+    void *worker;
+} GuestThread;
+static _Thread_local GuestThread guest_thread;
+static _Alignas(64) atomic_uint_fast64_t g_guest_pc;
 static atomic_uint_fast64_t g_frame;
 static atomic_int g_fps_milli;
 
+void host_bind_guest_worker(void *worker) {
+    guest_thread.worker = worker;
+}
+
+void *host_guest_worker(void) {
+    return guest_thread.worker;
+}
+
+void *host_record_guest_pc(uint64_t pc) {
+    GuestThread *thread = &guest_thread;
+    atomic_store_explicit(&thread->pc, pc, memory_order_relaxed);
+    if (!(thread->publications++ & 255u) || !pc)
+        atomic_store_explicit(&g_guest_pc, pc, memory_order_relaxed);
+    return thread->worker;
+}
+
 void host_set_guest_pc(uint64_t pc) {
-    atomic_store_explicit(&g_guest_pc, pc, memory_order_relaxed);
+    (void)host_record_guest_pc(pc);
 }
 
 uint64_t host_guest_pc(void) {
-    return atomic_load_explicit(&g_guest_pc, memory_order_relaxed);
+    uint64_t pc = atomic_load_explicit(&guest_thread.pc, memory_order_relaxed);
+    return pc ? pc : atomic_load_explicit(&g_guest_pc, memory_order_relaxed);
 }
 
 void host_frame_tick(void) {

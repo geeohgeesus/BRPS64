@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="artwork/barrel-roll.png" width="144" alt="BRPS64 barrel-roll icon">
+  <img src="artwork/barrel-roll-stars.png" width="144" alt="BRPS64 barrel-roll icon">
 </p>
 
 <h1 align="center">BarrelRollPS64 (BRPS64)</h1>
 
-<p align="center"><strong>V1.0.0</strong> · A PS5 recompiler for the Nintendo Switch 2 version of <em>Star Fox</em>.</p>
+<p align="center"><strong>V1.1.0</strong> · A PS5 recompiler for the Nintendo Switch 2 version of <em>Star Fox</em>.</p>
 
-BRPS64 brings SpaceAnimalsRecomp to PlayStation 5. On the first launch, select a decrypted `.nup` backup of *Star Fox*. The PS5 verifies the backup, translates the game code for its CPU, and compiles the graphics shaders for its GPU. It saves the finished build on the console. On later launches, the **BRPS64** Home tile starts the game.
+BRPS64 brings SpaceAnimalsRecomp to PlayStation 5. After the first language selection, BRPS64 automatically detects the game and update in the app folder. The PS5 verifies the backup, translates the game code for its CPU, and compiles the graphics shaders for its GPU. It saves the finished build on the console. On later launches, the **BRPS64** Home tile starts the game.
 
 <p align="center">
   <a href="https://github.com/geeohgeesus/BRPS64/releases/latest"><strong>Downloads</strong></a> ·
@@ -14,18 +14,25 @@ BRPS64 brings SpaceAnimalsRecomp to PlayStation 5. On the first launch, select a
   <a href="#controls">Controls</a> ·
   <a href="#debug-menu">Debug menu</a> ·
   <a href="#performance-and-known-issues">Performance</a> ·
-  <a href="#untested">Untested</a> ·
+  <a href="#campaign-co-op-on-one-ps5">Local co-op</a> ·
   <a href="https://github.com/geeohgeesus/BRPS64/issues/new?template=bug_report.yml">Report a bug</a> ·
   <a href="#credits-and-license">Credits</a>
 </p>
+
+## What's new in 1.1.0
+
+- **Local campaign co-op** lets two players share one ship on one PS5. Switch between pilot and gunner with a tilt or **L3 + R3**.
+- **16 language options** include regional variants. Choose one at first launch or follow the PS5 system language.
+- **Gameplay fixes** address slow motion during heavy collisions, including the boulder sequence on Macbeth. BRPS64 also prepares more shaders ahead of time to reduce stutter.
+- **Automatic setup** finds the game and update by their contents. Setup saves progress during long CPU builds and reuses verified work after an interruption.
 
 ## What you need
 
 | Requirement | Details |
 | --- | --- |
-| Console | A PS5 that supports folder-based homebrew. The game was built and tested on a **base PS5 running firmware 13.60**. |
+| Console | A PS5 that supports folder-based homebrew. Development testing included a **base PS5 on 13.60** and **PS5 Pro on 14.42**. |
 | Required launcher | **ShadowMount** registers the BRPS64 Home tile and mounts the app folder so it can run. [ShadowMountPlus](https://github.com/drakmor/ShadowMountPlus) |
-| Player download | [PPSA96464.zip](https://github.com/geeohgeesus/BRPS64/releases/latest/download/PPSA96464.zip) · [Checksums](https://github.com/geeohgeesus/BRPS64/releases/latest/download/SHA256SUMS.txt) |
+| Player download | Open the [latest release](https://github.com/geeohgeesus/BRPS64/releases/latest) and get `PPSA96464.zip` from **Assets**. The checksum is in `SHA256SUMS.txt`. |
 | PS5 Home tile | **BRPS64** · title ID `PPSA96464` |
 | Your game backup | A decrypted `.nup` of *Star Fox* with update **2.0.0** (v131072), game title ID `0400E88025B1A000` |
 | Tested display | 1920 × 1080 with a 60 fps target |
@@ -34,13 +41,12 @@ The download contains the BRPS64 player and build tools. The game code, textures
 
 ## Install and play
 
-**Allow about an hour for the first build on a base PS5.** The console logged 56 minutes of active build time across three runs that resumed the same build. The last CPU module took about 45 minutes. Once the build is complete, you can launch the game from the tile without recompiling.
+**Updating from 1.0.0?** Close BRPS64 and merge the new `PPSA96464` folder into the existing one. Leave your game files and saves in place. Choose a language at the first prompt and let BRPS64 finish updating the saved build.
 
 1. Make sure **ShadowMount is installed and running** on your PS5. BRPS64 requires it for this folder install and for launching the game from Home.
 2. Extract **`PPSA96464.zip`**. It contains a `PPSA96464` folder with `eboot.bin` at its root. The release includes `SHA256SUMS.txt` to verify the download.
-3. Put your `.nup` directly beside `eboot.bin`, keeping its filename. Copy the whole `PPSA96464` folder to `/data/homebrew/` on your PS5. If the player is already installed, you can copy just your `.nup` into `/data/homebrew/PPSA96464/`.
-4. Open **BRPS64** from Home. Choose **BRPS64 folder** and select your `.nup`. The **Backup ready** screen shows the detected update, file count and size.
-5. Press **X** to start the build. The progress screen shows the current phase, file and percentage. At **Build complete**, press **X** to start the game.
+3. Put your game and update **2.0.0** beside `eboot.bin` in `/data/homebrew/PPSA96464/`. A combined `.nup` or separate game and update NUPs work. Filenames can stay as they are.
+4. Launch **BRPS64**. Choose a language if prompted. The player scans the folder, verifies the files and builds automatically. Once the build finishes, the game starts.
 
 A backup named `Star Fox.nup` would sit beside `eboot.bin` as shown below.
 
@@ -50,14 +56,16 @@ A backup named `Star Fox.nup` would sit beside `eboot.bin` as shown below.
 └── Star Fox.nup
 ```
 
-BRPS64 creates its working folders on first launch. **Internal backups** and **USB** remain available if you already keep your file there. When the backup contains an uncompressed game archive, the player verifies its SHA-256 and reads the assets in place. Keep the `.nup` at the same path for future launches. Setup extracts compressed game archives to the console.
+BRPS64 creates its working folders on first launch. When the backup contains an uncompressed game archive, the player verifies its SHA-256 and reads the assets in place. Keep the files at the same paths for future launches. Setup extracts compressed game archives to the console.
 
 <details>
 <summary>Resuming setup or updating the player</summary>
 
-Circle cancels setup. Selecting the same backup again verifies completed files and resumes interrupted raw copies. After a successful build, opening the tile loads the prepared game.
+Hold **Circle** for two seconds to cancel setup. Press **X** to retry or relaunch BRPS64. Setup verifies saved work and resumes interrupted raw copies. CPU modules built with checkpoints can also resume partway through. Missing or damaged objects are rebuilt. After a successful build, opening the tile loads the prepared game.
 
-The player lives in `/data/homebrew/PPSA96464/`. The default build data and settings live in `/data/sar-ps5/`, and campaign saves live in `/data/sar-ps5/save/`. To update, close BRPS64 and copy the contents of the new player ZIP’s `PPSA96464` folder over the existing files. Leave your `.nup` in place.
+The player lives in `/data/homebrew/PPSA96464/`. The default build data and settings live in `/data/BRPS64/`, and campaign saves live in `/data/BRPS64/save/`. To update, close BRPS64 and copy the contents of the new player ZIP’s `PPSA96464` folder over the existing files. Leave your `.nup` in place.
+
+On first launch after an update, BRPS64 renames the old `/data/sar-ps5/` folder to `/data/BRPS64/`. The save, settings, logs and existing build move together. No manual transfer is needed. If both folders already contain data, BRPS64 leaves both intact and prefers the folder with the campaign save. When both contain saves, `/data/BRPS64/` takes priority.
 
 </details>
 
@@ -65,10 +73,29 @@ The player lives in `/data/homebrew/PPSA96464/`. The default build data and sett
 
 | Where | DualSense | Action |
 | --- | --- | --- |
-| Backup picker | D-pad up/down, then X | Choose a folder or backup |
-| Backup picker | Triangle | Refresh the list after copying a backup or connecting a drive |
-| Setup | Circle | Go back or cancel the current operation |
+| First launch | D-pad, then X | Choose and save a game language |
+| Setup | Hold Circle for 2 seconds | Cancel the current build |
+| Setup stopped | X | Rescan and retry |
 | In a mission | Options, then click the touchpad | Open the [debug menu](#debug-menu) |
+
+### Game language
+
+Choose **Follow PS5** or a language at first launch. To change it later, open **Settings → Gameplay → Language (next launch)** and restart BRPS64.
+
+Available choices are Japanese, English (US or UK), French (France or Canada), German, Italian, Spanish (Spain or Latin America), Dutch, Portuguese (Portugal or Brazil), Russian, Korean, and Chinese (Simplified or Traditional).
+
+### Campaign co-op on one PS5
+
+Sign each DualSense into a different local PS5 user. Start BRPS64 with the first controller. Choose **Campaign → Co-op: Local** and press **X** on the controls page. BRPS64 pairs the two controllers automatically. Both players share one ship and one screen.
+
+| Role | Starting controller | Controls |
+| --- | --- | --- |
+| Pilot | P1 | Steer with the left stick. Hold the controller flat. |
+| Gunner | P2 | Aim with the right stick and fire with R2. Hold the controller upright. |
+
+To trade roles, raise the pilot's controller upright and lower the gunner's controller flat. Hold those positions for about a third of a second. Holding both controllers the same way keeps the current roles. You can also click **L3 + R3** together on either controller to swap.
+
+**Online** remains visible in the play mode menu. Selecting it has no effect in 1.1.0.
 
 ## Debug menu
 
@@ -103,17 +130,13 @@ BRPS64 targets 1080p at 60 fps on a base PS5. A build compiled on the console co
 | Corneria terrain and lighting | The first campaign showed black terrain and logged skipped draws for 56 shader variants. A renderer update allowed shader compilation to use available shared memory. A repeat run with the same cheats reached the mission report with zero logged shader skips. |
 | Texture loading | Some visible textures still waited for memory on the repeat run. The updated renderer has been tested through Corneria. The other six missions were tested in the earlier full campaign. |
 
-## Untested
-
-- **Split-screen on one PS5.** Untested. BRPS64 reads one DualSense and has no second-player controller input.
-- **Local play between PS5s.** Untested and not implemented.
-- **Online multiplayer.** Untested.
+Campaign co-op uses a shared screen. Split-screen battles on one PS5 remain untested.
 
 ## Report a bug
 
 If BRPS64 crashes, freezes, or stops during setup, describe what was on screen and the last action before it happened. Include your PS5 model, firmware, and BRPS64 release if you know them. You can file a report even if the console didn’t write a log. [Report a bug](https://github.com/geeohgeesus/BRPS64/issues/new?template=bug_report.yml) · [Existing reports](https://github.com/geeohgeesus/BRPS64/issues)
 
-To find a log, open `/data/sar-ps5/logs/` with the file manager or FTP client you use for your PS5.
+To find a log, open `/data/BRPS64/logs/` with the file manager or FTP client you use for your PS5.
 
 - After a **crash back to Home**, copy the `crash-<number>.log` whose modification time matches the crash.
 - For a **freeze or a failed build**, or if the crash file is missing, copy the part of `boot.log` from the affected run. Each launch adds a new `0.000 [boot] logger open` line.
@@ -142,7 +165,7 @@ python3 -m builder build --nup /path/to/your-backup.nup --lift --shaders --out o
 
 ## Credits and license
 
-BRPS64 adds the on-console backup picker, build and resume workflow, DualSense controls and prompts, graphics-memory and frame-pacing changes, mission-menu additions, and original artwork. The following projects and contributors provide the game recompiler, compiler tools, and PS5 platform.
+BRPS64 adds on-console game detection, automatic builds and resume support, DualSense controls and prompts, graphics-memory and frame-pacing changes, mission-menu additions, and original artwork. The following projects and contributors provide the game recompiler, compiler tools, and PS5 platform.
 
 | Who | What their work made possible |
 | --- | --- |

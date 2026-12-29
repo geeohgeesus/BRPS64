@@ -216,7 +216,7 @@ extern "C" int barrel_save_render_settings(const void *data, size_t size) {
 extern "C" int barrel_save_overlay(const void *data, size_t size) {
     if (size < 24 || size > (2u << 20) || memcmp(data, "BRROWS1\0", 8) != 0) return -1;
     if (!write_override("mission-rows.bin", data, size)) return -1;
-    host_log_sync("setup", "Built native debug menu from backup: %zu overlay bytes", size);
+    host_log_sync("setup", "Built native mission and gameplay settings from backup: %zu overlay bytes", size);
     return 0;
 }
 

@@ -1,4 +1,6 @@
-extern "C" void barrel_setup_draw(void *canvas);
+extern "C" const uint32_t *barrel_setup_draw(unsigned tick);
+extern "C" const uint32_t *barrel_loading_draw(unsigned state, unsigned tick, uint64_t mib);
+extern "C" void barrel_loading_release(void);
 
 // Recorded on the same queue and swapchain that will present the game.
 struct BootHostBuffer {
@@ -92,6 +94,7 @@ static bool boot_rgba8(VkFormat fmt) {
 static void boot_finish() {
     boot_ended = true;
     boot_active.store(false);
+    barrel_loading_release();
     wait_serial(std::max(boot_submit, probe_submit), "release boot screen");
     boot_canvas.clear();
     boot_probe.clear();
@@ -154,6 +157,7 @@ static bool boot_game_visible(Image &src, uint64_t frame) {
     probe_submit = g.submitted + 1;
     return false;
 }
+
 static bool boot_draw(VkImage dst, Image *src, uint64_t frame) {
     if (boot_ended) {
         if ((boot_canvas.buffer || boot_probe.buffer) &&
@@ -180,6 +184,7 @@ static bool boot_draw(VkImage dst, Image *src, uint64_t frame) {
             // A probe recorded this frame still belongs to the next submission.
             boot_ended = true;
             boot_active.store(false);
+            barrel_loading_release();
             return false;
         }
         boot_width = w;
@@ -191,28 +196,11 @@ static bool boot_draw(VkImage dst, Image *src, uint64_t frame) {
         if (boot_submit)
             wait_serial(boot_submit, "update boot screen");
         static sar_boot_ui::Canvas canvas;
-        int pct = int(state & 255);
-        if (SarBootPhase(state >> 8) == SAR_BOOT_SETUP)
-            barrel_setup_draw(&canvas);
-        else
-            sar_boot_ui::paint(canvas, SarBootPhase(state >> 8), pct == 255 ? -1 : pct, tick,
-                               boot_bytes.load() >> 20);
+        const uint32_t *hd = SarBootPhase(state >> 8) == SAR_BOOT_SETUP
+            ? barrel_setup_draw(tick) : barrel_loading_draw(state, tick, boot_bytes.load() >> 20);
         auto *dest = reinterpret_cast<uint32_t *>(boot_canvas.mapped);
         bool rgba = g.scfmt == VK_FORMAT_R8G8B8A8_UNORM || g.scfmt == VK_FORMAT_R8G8B8A8_SRGB;
-        uint32_t last_y = ~0u;
-        for (uint32_t y = 0; y < h; ++y) {
-            uint32_t sy = y * sar_boot_ui::height / h;
-            auto *row = dest + size_t(y) * w;
-            if (sy == last_y) {
-                std::memcpy(row, row - w, w * 4);
-                continue;
-            }
-            for (uint32_t x = 0; x < w; ++x) {
-                uint32_t c = canvas.pixels[sy][x * sar_boot_ui::width / w];
-                row[x] = rgba ? ((c & 0xff00ff00) | ((c >> 16) & 255) | ((c & 255) << 16)) : c;
-            }
-            last_y = sy;
-        }
+        sar_boot_ui::copy_frame(dest, w, h, rgba, canvas, hd);
         last_paint_state = state;
         last_paint_time = tick;
     }
